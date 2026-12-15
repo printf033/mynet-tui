@@ -65,11 +65,7 @@ pub fn find_config_path() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let candidates = [
-        "config/config.lua",
-        "../mynet/config/config.lua",
-        "config.lua",
-    ];
+    let candidates = ["config/config.lua", "../../config/config.lua", "config.lua"];
     for c in candidates {
         let p = Path::new(c);
         if p.exists() {
@@ -234,48 +230,36 @@ impl LuaConfigDoc {
             .map_err(|e| format!("Failed to write {}: {e}", self.path.display()))
     }
 
-    pub fn apply_channel_to_agent(&mut self, ch: &ChannelConfig) {
-        if let Some(sec_idx) = self.sections.iter().position(|s| s.name == "agent") {
-            let updates = [
-                (
-                    "upstreamUrl",
-                    format!("\"{}\"", escape_lua_str(&ch.base_url)),
-                ),
-                (
-                    "upstreamApiKey",
-                    format!("\"{}\"", escape_lua_str(&ch.api_key)),
-                ),
-                (
-                    "upstreamModel",
-                    format!("\"{}\"", escape_lua_str(&ch.model)),
-                ),
-            ];
-            for (key, val) in updates {
-                if let Some(item_idx) = self.sections[sec_idx]
-                    .items
-                    .iter()
-                    .position(|it| it.key == key)
-                {
-                    self.update_item(sec_idx, item_idx, val);
-                }
-            }
+    pub fn active_channel_index(&self) -> Option<usize> {
+        self.channels
+            .iter()
+            .enumerate()
+            .filter(|(_, ch)| ch.enabled && !ch.base_url.is_empty() && !ch.model.is_empty())
+            .max_by_key(|(_, ch)| ch.priority)
+            .map(|(idx, _)| idx)
+    }
+
+    pub fn activate_channel(&mut self, idx: usize) -> Option<ChannelConfig> {
+        let channel = self.channels.get_mut(idx)?;
+        if !channel.enabled || channel.base_url.is_empty() || channel.model.is_empty() {
+            return None;
         }
-    }
 
-    pub fn active_upstream_url(&self) -> Option<&str> {
-        self.sections
+        let max_priority = self
+            .channels
             .iter()
-            .find(|s| s.name == "agent")
-            .and_then(|s| s.items.iter().find(|i| i.key == "upstreamUrl"))
-            .map(|i| strip_lua_quotes(&i.value))
-    }
-
-    pub fn active_upstream_model(&self) -> Option<&str> {
-        self.sections
-            .iter()
-            .find(|s| s.name == "agent")
-            .and_then(|s| s.items.iter().find(|i| i.key == "upstreamModel"))
-            .map(|i| strip_lua_quotes(&i.value))
+            .filter(|ch| ch.enabled)
+            .map(|ch| ch.priority)
+            .max();
+        if max_priority == Some(i32::MAX) {
+            for channel in self.channels.iter_mut().filter(|ch| ch.enabled) {
+                channel.priority = 0;
+            }
+            self.channels[idx].priority = 1;
+        } else {
+            self.channels[idx].priority = max_priority.unwrap_or(0) + 1;
+        }
+        Some(self.channels[idx].clone())
     }
 
     pub fn save_channels(&mut self) -> Result<(), String> {

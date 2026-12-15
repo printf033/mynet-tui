@@ -158,7 +158,18 @@ async fn run_loop(
                         _ => {}
                     }
                 } else if let Event::Key(key) = te && key.kind == KeyEventKind::Press {
-                    handle_key(&mut app, key, &client, &ev_tx);
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('v')
+                    {
+                        app.text_selection_mode = !app.text_selection_mode;
+                        if app.text_selection_mode {
+                            execute!(terminal.backend_mut(), DisableMouseCapture)?;
+                        } else {
+                            execute!(terminal.backend_mut(), EnableMouseCapture)?;
+                        }
+                    } else {
+                        handle_key(&mut app, key, &client, &ev_tx);
+                    }
                 }
             }
         }
@@ -294,25 +305,13 @@ fn handle_key(
                         ch.enabled = !ch.enabled;
                         let name = ch.name.clone();
                         let state = if ch.enabled { "enabled" } else { "disabled" };
-                        let toggled_model = if ch.enabled && !ch.model.is_empty() {
-                            Some(ch.model.clone())
-                        } else {
-                            None
-                        };
                         match doc.save_channels() {
                             Ok(()) => {
                                 app.ch_status = Some(format!("Channel '{}' {state}", name));
-                                if let Some(m) = toggled_model {
-                                    app.model = m;
-                                } else {
-                                    app.model = doc
-                                        .channels
-                                        .iter()
-                                        .filter(|c| c.enabled && !c.model.is_empty())
-                                        .max_by_key(|c| c.priority)
-                                        .map(|c| c.model.clone())
-                                        .unwrap_or_default();
-                                }
+                                app.model = doc
+                                    .active_channel_index()
+                                    .map(|idx| doc.channels[idx].model.clone())
+                                    .unwrap_or_default();
                             }
                             Err(e) => {
                                 app.ch_status = Some(format!("Save failed: {e}"));
@@ -323,10 +322,10 @@ fn handle_key(
             }
             KeyCode::Enter | KeyCode::Char('a') => {
                 if let Some(doc) = app.lua_config.as_mut() {
-                    if let Some(ch) = doc.channels.get(app.ch_selected).cloned() {
-                        doc.apply_channel_to_agent(&ch);
-                        match doc.save() {
+                    if let Some(ch) = doc.activate_channel(app.ch_selected) {
+                        match doc.save_channels() {
                             Ok(()) => {
+                                app.model = ch.model.clone();
                                 app.ch_status = Some(format!(
                                     "Activated '{}' ({}) -> hot-reloading kernel...",
                                     ch.name, ch.model
@@ -345,6 +344,9 @@ fn handle_key(
                                 app.ch_status = Some(format!("Failed to activate: {e}"));
                             }
                         }
+                    } else {
+                        app.ch_status =
+                            Some("Activate an enabled channel with a Base URL and model".into());
                     }
                 }
             }

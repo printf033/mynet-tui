@@ -206,30 +206,32 @@ pub struct App {
     pub spinner_tick: usize,
     pub scroll_offset: u16,
     pub auto_scroll: bool,
+    pub text_selection_mode: bool,
     pub transcript_rect: ratatui::layout::Rect,
     pub composer_rect: ratatui::layout::Rect,
     pub last_event_seq: u64,
     pub should_quit: bool,
 }
 
+fn resolve_model(model: &str, config: Option<&crate::lua_config::LuaConfigDoc>) -> String {
+    if !model.trim().is_empty() {
+        return model.to_string();
+    }
+
+    config
+        .and_then(|c| {
+            c.active_channel_index()
+                .map(|idx| c.channels[idx].model.as_str())
+        })
+        .unwrap_or_default()
+        .to_string()
+}
+
 impl App {
     pub fn new(model: String, openai_url: String, clash_url: String) -> Self {
         let lua_config = crate::lua_config::find_config_path()
             .and_then(|p| crate::lua_config::LuaConfigDoc::load(p).ok());
-        let resolved_model = if model.is_empty() {
-            lua_config
-                .as_ref()
-                .and_then(|c| {
-                    c.channels
-                        .iter()
-                        .filter(|ch| ch.enabled && !ch.model.is_empty())
-                        .max_by_key(|ch| ch.priority)
-                        .map(|ch| ch.model.clone())
-                })
-                .unwrap_or_default()
-        } else {
-            model
-        };
+        let resolved_model = resolve_model(&model, lua_config.as_ref());
         let mut app = Self {
             model: resolved_model,
             openai_url,
@@ -266,6 +268,7 @@ impl App {
             spinner_tick: 0,
             scroll_offset: 0,
             auto_scroll: true,
+            text_selection_mode: false,
             transcript_rect: ratatui::layout::Rect::default(),
             composer_rect: ratatui::layout::Rect::default(),
             last_event_seq: 0,
@@ -497,5 +500,63 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(channels: Vec<crate::lua_config::ChannelConfig>) -> crate::lua_config::LuaConfigDoc {
+        crate::lua_config::LuaConfigDoc {
+            path: std::path::PathBuf::new(),
+            lines: Vec::new(),
+            sections: Vec::new(),
+            channels,
+        }
+    }
+
+    #[test]
+    fn resolves_model_from_active_channel() {
+        let mut channel = crate::lua_config::ChannelConfig::default();
+        channel.model = "channel-model".into();
+        let config = config(vec![channel]);
+
+        assert_eq!(resolve_model("", Some(&config)), "channel-model");
+    }
+
+    #[test]
+    fn resolves_model_from_highest_priority_channel() {
+        let mut lower = crate::lua_config::ChannelConfig::default();
+        lower.model = "lower-priority".into();
+        lower.priority = 1;
+        let mut higher = crate::lua_config::ChannelConfig::default();
+        higher.model = "higher-priority".into();
+        higher.priority = 2;
+        let config = config(vec![lower, higher]);
+
+        assert_eq!(resolve_model("", Some(&config)), "higher-priority");
+    }
+
+    #[test]
+    fn activating_channel_makes_it_the_selected_channel() {
+        let mut lower = crate::lua_config::ChannelConfig::default();
+        lower.priority = 1;
+        let mut higher = crate::lua_config::ChannelConfig::default();
+        higher.priority = 2;
+        let mut config = config(vec![lower, higher]);
+
+        assert_eq!(config.activate_channel(0).unwrap().priority, 3);
+        assert_eq!(config.active_channel_index(), Some(0));
+    }
+
+    #[test]
+    fn explicit_model_takes_precedence() {
+        let config = config(Vec::new());
+
+        assert_eq!(
+            resolve_model("explicit-model", Some(&config)),
+            "explicit-model"
+        );
     }
 }

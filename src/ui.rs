@@ -94,7 +94,11 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let line = Line::from(vec![
         Span::raw(" "),
         Span::styled(
-            &app.model,
+            if app.model.is_empty() {
+                "model: not configured"
+            } else {
+                app.model.as_str()
+            },
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -755,10 +759,15 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let copy_hint = if app.text_selection_mode {
+        "Select text to copy │ Ctrl+V resume"
+    } else {
+        "Ctrl+V copy mode"
+    };
     if !app.net.online {
         let text = format!(
-            " ⚠ 内核未连接 ({}) │ Tab complete │ ↑/↓ select/history │ Ctrl+C quit",
-            app.clash_url
+            " ⚠ 内核未连接 ({}) │ {copy_hint} │ PgUp/PgDn scroll │ Ctrl+C quit",
+            app.clash_url,
         );
         let footer = Paragraph::new(Span::styled(
             text,
@@ -767,8 +776,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(footer, area);
     } else {
         let text = format!(
-            " API: {} │ Tab complete │ ↑/↓ select/history │ Ctrl+C quit",
-            app.clash_url
+            " API: {} │ {copy_hint} │ PgUp/PgDn scroll │ Ctrl+C quit",
+            app.clash_url,
         );
         let footer = Paragraph::new(Span::styled(text, Style::default().fg(Color::DarkGray)));
         frame.render_widget(footer, area);
@@ -859,15 +868,14 @@ fn render_channels(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let active_url = doc.active_upstream_url().unwrap_or("");
-    let active_model = doc.active_upstream_model().unwrap_or("");
+    let active_channel = doc.active_channel_index();
 
     let rows: Vec<Row> = doc
         .channels
         .iter()
         .enumerate()
         .map(|(i, ch)| {
-            let is_active = ch.base_url == active_url && ch.model == active_model;
+            let is_active = active_channel == Some(i);
             let active_cell = if is_active { "●" } else { " " };
             let enabled_cell = if ch.enabled { "ON" } else { "OFF" };
             let test_cell = match app.ch_test_results.get(i) {
