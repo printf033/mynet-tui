@@ -95,6 +95,7 @@ pub enum TranscriptItem {
     Assistant {
         reasoning: String,
         content: String,
+        raw: String,
     },
     Tool {
         agent_id: String,
@@ -136,6 +137,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/channels",
         desc: "Toggle LLM Channel Manager (9router-style)",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/raw",
+        desc: "Toggle full raw network response in transcript",
         takes_arg: false,
     },
     SlashCommand {
@@ -203,11 +209,14 @@ pub struct App {
     pub context_tokens: u64,
     pub context_window_tokens: Option<u64>,
     pub streaming: bool,
+    pub show_raw_response: bool,
     pub spinner_tick: usize,
     pub scroll_offset: u16,
+    pub transcript_max_scroll: u16,
     pub auto_scroll: bool,
     pub text_selection_mode: bool,
     pub transcript_rect: ratatui::layout::Rect,
+    pub transcript_bottom_button_rect: ratatui::layout::Rect,
     pub composer_rect: ratatui::layout::Rect,
     pub last_event_seq: u64,
     pub should_quit: bool,
@@ -265,11 +274,14 @@ impl App {
             context_tokens: 0,
             context_window_tokens: None,
             streaming: false,
+            show_raw_response: false,
             spinner_tick: 0,
             scroll_offset: 0,
+            transcript_max_scroll: 0,
             auto_scroll: true,
             text_selection_mode: false,
             transcript_rect: ratatui::layout::Rect::default(),
+            transcript_bottom_button_rect: ratatui::layout::Rect::default(),
             composer_rect: ratatui::layout::Rect::default(),
             last_event_seq: 0,
             should_quit: false,
@@ -370,6 +382,24 @@ impl App {
         trimmed
     }
 
+    pub fn scroll_transcript_up(&mut self, amount: u16) {
+        self.auto_scroll = false;
+        self.scroll_offset = self.scroll_offset.saturating_sub(amount);
+    }
+
+    pub fn scroll_transcript_down(&mut self, amount: u16) {
+        self.scroll_offset = self
+            .scroll_offset
+            .saturating_add(amount)
+            .min(self.transcript_max_scroll);
+        self.auto_scroll = self.scroll_offset == self.transcript_max_scroll;
+    }
+
+    pub fn jump_to_transcript_bottom(&mut self) {
+        self.scroll_offset = self.transcript_max_scroll;
+        self.auto_scroll = true;
+    }
+
     pub fn handle_client_event(&mut self, ev: ClientEvent) {
         match ev {
             ClientEvent::ReasoningDelta(r) => {
@@ -379,7 +409,6 @@ impl App {
                 {
                     reasoning.push_str(&r);
                 }
-                self.auto_scroll = true;
             }
             ClientEvent::TextDelta(t) => {
                 self.ensure_assistant_tail();
@@ -387,7 +416,16 @@ impl App {
                 {
                     content.push_str(&t);
                 }
-                self.auto_scroll = true;
+            }
+            ClientEvent::RawResponse(raw) => {
+                self.ensure_assistant_tail();
+                if let Some(TranscriptItem::Assistant {
+                    raw: transcript_raw,
+                    ..
+                }) = self.transcript.last_mut()
+                {
+                    transcript_raw.push_str(&raw);
+                }
             }
             ClientEvent::Usage(u) => {
                 if u.prompt_tokens > 0 {
@@ -415,7 +453,6 @@ impl App {
                 self.streaming = false;
                 self.transcript
                     .push(TranscriptItem::System(format!("Error: {err}")));
-                self.auto_scroll = true;
             }
             ClientEvent::KernelEvents(latest, events) => {
                 self.last_event_seq = latest;
@@ -431,7 +468,6 @@ impl App {
             }
             ClientEvent::PullNetResult(msg) => {
                 self.transcript.push(TranscriptItem::System(msg));
-                self.auto_scroll = true;
             }
             ClientEvent::NodeTested {
                 group,
@@ -455,6 +491,7 @@ impl App {
             self.transcript.push(TranscriptItem::Assistant {
                 reasoning: String::new(),
                 content: String::new(),
+                raw: String::new(),
             });
         }
     }
@@ -469,7 +506,6 @@ impl App {
                     ok: true,
                     finished: false,
                 });
-                self.auto_scroll = true;
             }
             "tool_result" => {
                 if let Some(TranscriptItem::Tool {
@@ -492,7 +528,6 @@ impl App {
                         finished: true,
                     });
                 }
-                self.auto_scroll = true;
             }
             "compaction" => {
                 self.transcript

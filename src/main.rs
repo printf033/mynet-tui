@@ -9,7 +9,7 @@ use clap::Parser;
 use client::{ChatMessage, ClientEvent, MynetClient};
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -140,19 +140,22 @@ async fn run_loop(
                 if let Event::Mouse(mouse) = te {
                     let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
                     match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left)
+                            if app.transcript_bottom_button_rect.contains(pos) => {
+                            app.jump_to_transcript_bottom();
+                        }
                         MouseEventKind::ScrollUp => {
                             if app.composer_rect.contains(pos) {
                                 app.history_prev();
-                            } else {
-                                app.auto_scroll = false;
-                                app.scroll_offset = app.scroll_offset.saturating_sub(3);
+                            } else if app.transcript_rect.contains(pos) {
+                                app.scroll_transcript_up(3);
                             }
                         }
                         MouseEventKind::ScrollDown => {
                             if app.composer_rect.contains(pos) {
                                 app.history_next();
-                            } else {
-                                app.scroll_offset = app.scroll_offset.saturating_add(3);
+                            } else if app.transcript_rect.contains(pos) {
+                                app.scroll_transcript_down(3);
                             }
                         }
                         _ => {}
@@ -637,6 +640,9 @@ fn handle_key(
             app.cursor = app.input.len();
             app.cmd_selected = 0;
         }
+        KeyCode::F(6) => {
+            app.show_raw_response = !app.show_raw_response;
+        }
         KeyCode::Enter => {
             if popup_open {
                 let idx = app.cmd_selected.min(matches.len() - 1);
@@ -701,19 +707,18 @@ fn handle_key(
                 app.history_next();
             }
         }
-        KeyCode::PageUp => {
+        KeyCode::PageUp => app.scroll_transcript_up(5),
+        KeyCode::PageDown => app.scroll_transcript_down(5),
+        KeyCode::Home => {
             app.auto_scroll = false;
-            app.scroll_offset = app.scroll_offset.saturating_sub(5);
+            app.scroll_offset = 0;
         }
-        KeyCode::PageDown => {
-            app.scroll_offset = app.scroll_offset.saturating_add(5);
-        }
+        KeyCode::End => app.jump_to_transcript_bottom(),
         KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::ALT) => {
-            app.auto_scroll = false;
-            app.scroll_offset = app.scroll_offset.saturating_sub(3);
+            app.scroll_transcript_up(3);
         }
         KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::ALT) => {
-            app.scroll_offset = app.scroll_offset.saturating_add(3);
+            app.scroll_transcript_down(3);
         }
         KeyCode::Char(c) => app.insert_char(c),
         _ => {}
@@ -801,6 +806,9 @@ fn handle_slash(
                 ViewMode::Channels => ViewMode::Chat,
                 _ => ViewMode::Channels,
             };
+        }
+        "/raw" => {
+            app.show_raw_response = !app.show_raw_response;
         }
         "/reload" => {
             app.transcript.push(TranscriptItem::System(

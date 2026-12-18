@@ -92,6 +92,7 @@ pub struct NetworkSnapshot {
 pub enum ClientEvent {
     ReasoningDelta(String),
     TextDelta(String),
+    RawResponse(String),
     Usage(UsageStats),
     ContextWindowUpdated(u64),
     StreamDone,
@@ -415,9 +416,22 @@ impl MynetClient {
             }
         };
 
-        if !resp.status().is_success() {
-            let status = resp.status();
+        let status = resp.status();
+        let response_headers = resp
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                format!("{}: {}", name, value.to_str().unwrap_or("?binary?"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = tx.send(ClientEvent::RawResponse(format!(
+            "HTTP {status}\n{response_headers}\n\n"
+        )));
+
+        if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            let _ = tx.send(ClientEvent::RawResponse(text.clone()));
             let _ = tx.send(ClientEvent::StreamError(format!("HTTP {status}: {text}")));
             return;
         }
@@ -438,6 +452,7 @@ impl MynetClient {
             while let Some(pos) = buf.find('\n') {
                 let line = buf[..pos].trim_end_matches('\r').to_string();
                 buf.drain(..=pos);
+                let _ = tx.send(ClientEvent::RawResponse(format!("{line}\n")));
 
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;

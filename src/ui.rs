@@ -306,7 +306,11 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                 }
                 lines.push(Line::raw(""));
             }
-            TranscriptItem::Assistant { reasoning, content } => {
+            TranscriptItem::Assistant {
+                reasoning,
+                content,
+                raw,
+            } => {
                 if !reasoning.is_empty() {
                     for (i, l) in reasoning.lines().enumerate() {
                         let prefix = if i == 0 { "  💭 " } else { "     " };
@@ -322,6 +326,32 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                     }
                 }
                 lines.extend(render_markdown_lines(content));
+                if !raw.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "  ── RAW NETWORK RESPONSE ──",
+                        Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+                    )));
+                    let raw_lines = raw.lines();
+                    let visible_lines = if app.show_raw_response { usize::MAX } else { 6 };
+                    for raw_line in raw_lines.clone().take(visible_lines) {
+                        let clipped: String = raw_line.chars().take(180).collect();
+                        lines.push(Line::from(Span::styled(
+                            format!("  {clipped}"),
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                    if !app.show_raw_response || raw_lines.clone().skip(visible_lines).next().is_some() {
+                        lines.push(Line::from(Span::styled(
+                            "  … press F6 or /raw to show full response",
+                            Style::default().fg(Color::Yellow),
+                        )));
+                    } else if app.show_raw_response {
+                        lines.push(Line::from(Span::styled(
+                            "  press F6 or /raw to collapse",
+                            Style::default().fg(Color::Yellow),
+                        )));
+                    }
+                }
                 lines.push(Line::raw(""));
             }
             TranscriptItem::Tool {
@@ -381,14 +411,41 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let total_lines = para.line_count(inner_width) as u16;
     let max_scroll = total_lines.saturating_sub(inner_height);
+    app.transcript_max_scroll = max_scroll;
     if app.auto_scroll {
         app.scroll_offset = max_scroll;
     } else if app.scroll_offset > max_scroll {
         app.scroll_offset = max_scroll;
     }
 
+    if app.scroll_offset == max_scroll {
+        app.auto_scroll = true;
+    }
+
     let para = para.scroll((app.scroll_offset, 0));
     frame.render_widget(para, area);
+
+    if !app.auto_scroll && area.width >= 12 && area.height >= 3 {
+        let button_width = 10;
+        let button_area = Rect::new(
+            area.x + area.width - button_width - 1,
+            area.y + area.height - 2,
+            button_width,
+            1,
+        );
+        app.transcript_bottom_button_rect = button_area;
+        frame.render_widget(
+            Paragraph::new(" ↓ Bottom ").style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            button_area,
+        );
+    } else {
+        app.transcript_bottom_button_rect = Rect::default();
+    }
 }
 
 fn render_composer(frame: &mut Frame, app: &mut App, area: Rect) {
