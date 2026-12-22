@@ -1,6 +1,12 @@
 use crate::client::{
     AgentInfo, ChatMessage, ClientEvent, KernelEvent, NetworkSnapshot, UsageStats,
 };
+use crate::session::{
+    PreviewCache, SavedSession, SessionMeta, SessionQuery, SessionSortMode, SessionStore,
+    current_workspace, derive_title, generate_session_id, select_sessions, truncate_id,
+    unix_now_secs,
+};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -8,6 +14,119 @@ pub enum ViewMode {
     Network,
     Config,
     Channels,
+    Sessions,
+}
+
+#[derive(Default)]
+pub struct SessionPickerState {
+    pub all_sessions: Vec<SessionMeta>,
+    pub filtered: Vec<SessionMeta>,
+    pub selected: usize,
+    pub list_scroll: usize,
+    pub preview_scroll: u16,
+    pub preview_max_scroll: u16,
+    pub preview_cache: PreviewCache,
+    pub current_preview: Option<SavedSession>,
+    pub preview_error: Option<String>,
+    pub search_mode: bool,
+    pub search_input: String,
+    pub sort_mode: SessionSortMode,
+    pub show_all_workspaces: bool,
+    pub show_archived: bool,
+    pub rename_mode: bool,
+    pub rename_input: String,
+    pub confirm_delete: Option<String>,
+    pub confirm_resume: Option<SessionMeta>,
+    pub status: Option<String>,
+    pub load_error: Option<String>,
+}
+
+impl SessionPickerState {
+    pub fn refresh_from_store(
+        &mut self,
+        store: &SessionStore,
+        workspace: &str,
+        prefer_id: Option<&str>,
+    ) {
+        self.preview_cache.clear();
+        self.current_preview = None;
+        self.preview_error = None;
+        match store.list_meta() {
+            Ok(list) => {
+                self.all_sessions = list;
+                self.load_error = None;
+                self.apply_filter(workspace, prefer_id);
+                self.refresh_preview(store);
+            }
+            Err(err) => {
+                self.all_sessions.clear();
+                self.filtered.clear();
+                self.selected = 0;
+                self.load_error = Some(err);
+            }
+        }
+    }
+
+    pub fn apply_filter(&mut self, workspace: &str, prefer_id: Option<&str>) {
+        let query = SessionQuery {
+            workspace_scope: if self.show_all_workspaces {
+                None
+            } else {
+                Some(workspace.to_string())
+            },
+            show_archived: self.show_archived,
+            hide_empty: true,
+            search: self.search_input.clone(),
+            sort: self.sort_mode,
+        };
+        let keep_id = prefer_id
+            .map(|s| s.to_string())
+            .or_else(|| self.selected_meta().map(|m| m.id.clone()));
+        self.filtered = select_sessions(&self.all_sessions, &query)
+            .into_iter()
+            .cloned()
+            .collect();
+        if self.filtered.is_empty() {
+            self.selected = 0;
+            self.list_scroll = 0;
+            return;
+        }
+        if let Some(id) = keep_id
+            && let Some(pos) = self.filtered.iter().position(|m| m.id == id)
+        {
+            self.selected = pos;
+        } else {
+            self.selected = self.selected.min(self.filtered.len() - 1);
+        }
+    }
+
+    pub fn selected_meta(&self) -> Option<&SessionMeta> {
+        self.filtered.get(self.selected)
+    }
+
+    pub fn refresh_preview(&mut self, store: &SessionStore) {
+        self.preview_scroll = 0;
+        self.preview_max_scroll = 0;
+        self.preview_error = None;
+        let Some(id) = self.selected_meta().map(|m| m.id.clone()) else {
+            self.current_preview = None;
+            return;
+        };
+        if let Some(cached) = self.preview_cache.get(&id) {
+            self.current_preview = Some(cached.clone());
+            return;
+        }
+        match store.load_session(&id) {
+            Ok(saved) => {
+                self.preview_cache.insert(id, saved.clone());
+                self.current_preview = Some(saved);
+            }
+            Err(err) => {
+                self.current_preview = None;
+                self.preview_error = Some(err);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,17 +208,20 @@ impl ChannelForm {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TranscriptItem {
     User(String),
     Assistant {
         reasoning: String,
         content: String,
-        raw: String,
     },
     Tool {
+        #[serde(default)]
+        run_id: String,
         agent_id: String,
         name: String,
+        #[serde(default)]
+        args: String,
         output: String,
         ok: bool,
         finished: bool,
@@ -140,28 +262,18 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         takes_arg: false,
     },
     SlashCommand {
-        name: "/raw",
-        desc: "Toggle full raw network response in transcript",
-        takes_arg: false,
-    },
-    SlashCommand {
         name: "/reload",
         desc: "Hot-reload mynet kernel Lua configuration",
         takes_arg: false,
     },
     SlashCommand {
-        name: "/pull_net",
-        desc: "Pull subscription to ./local/ (/pull_net [url])",
-        takes_arg: true,
+        name: "/sessions",
+        desc: "Browse, search, and resume saved sessions",
+        takes_arg: false,
     },
     SlashCommand {
-        name: "/model",
-        desc: "Switch target model or agent (/model <name>)",
-        takes_arg: true,
-    },
-    SlashCommand {
-        name: "/clear",
-        desc: "Clear transcript and history",
+        name: "/new",
+        desc: "Start a new conversation (saves current)",
         takes_arg: false,
     },
     SlashCommand {
@@ -208,8 +320,10 @@ pub struct App {
     pub total_usage: UsageStats,
     pub context_tokens: u64,
     pub context_window_tokens: Option<u64>,
+    pub turn_has_context_update: bool,
     pub streaming: bool,
-    pub show_raw_response: bool,
+    pub streaming_started_at: Option<std::time::Instant>,
+    pub request_status: Option<String>,
     pub spinner_tick: usize,
     pub scroll_offset: u16,
     pub transcript_max_scroll: u16,
@@ -217,8 +331,19 @@ pub struct App {
     pub text_selection_mode: bool,
     pub transcript_rect: ratatui::layout::Rect,
     pub transcript_bottom_button_rect: ratatui::layout::Rect,
+    pub transcript_scrollbar_rect: ratatui::layout::Rect,
+    pub transcript_scrollbar_drag_grab: Option<u16>,
+    pub expanded_tool_outputs: std::collections::HashSet<usize>,
+    pub tool_output_hit_rects: Vec<(usize, ratatui::layout::Rect)>,
     pub composer_rect: ratatui::layout::Rect,
+    pub composer_scroll: u16,
+    pub composer_follow_cursor: bool,
     pub last_event_seq: u64,
+    pub workspace: String,
+    pub session_meta: SessionMeta,
+    pub session_has_content: bool,
+    pub session_dirty: bool,
+    pub session_picker: SessionPickerState,
     pub should_quit: bool,
 }
 
@@ -241,6 +366,12 @@ impl App {
         let lua_config = crate::lua_config::find_config_path()
             .and_then(|p| crate::lua_config::LuaConfigDoc::load(p).ok());
         let resolved_model = resolve_model(&model, lua_config.as_ref());
+        let workspace = current_workspace();
+        let session_meta = SessionMeta::new(
+            generate_session_id(),
+            workspace.clone(),
+            resolved_model.clone(),
+        );
         let mut app = Self {
             model: resolved_model,
             openai_url,
@@ -273,8 +404,10 @@ impl App {
             total_usage: UsageStats::default(),
             context_tokens: 0,
             context_window_tokens: None,
+            turn_has_context_update: false,
             streaming: false,
-            show_raw_response: false,
+            streaming_started_at: None,
+            request_status: None,
             spinner_tick: 0,
             scroll_offset: 0,
             transcript_max_scroll: 0,
@@ -282,8 +415,19 @@ impl App {
             text_selection_mode: false,
             transcript_rect: ratatui::layout::Rect::default(),
             transcript_bottom_button_rect: ratatui::layout::Rect::default(),
+            transcript_scrollbar_rect: ratatui::layout::Rect::default(),
+            transcript_scrollbar_drag_grab: None,
+            expanded_tool_outputs: std::collections::HashSet::new(),
+            tool_output_hit_rects: Vec::new(),
             composer_rect: ratatui::layout::Rect::default(),
+            composer_scroll: 0,
+            composer_follow_cursor: true,
             last_event_seq: 0,
+            workspace,
+            session_meta,
+            session_has_content: false,
+            session_dirty: false,
+            session_picker: SessionPickerState::default(),
             should_quit: false,
         };
         app.transcript.push(TranscriptItem::System(
@@ -307,6 +451,19 @@ impl App {
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
         self.cmd_selected = 0;
+        self.composer_follow_cursor = true;
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = normalized
+            .chars()
+            .filter(|character| !character.is_control() || *character == '\n')
+            .collect::<String>();
+        self.input.insert_str(self.cursor, &text);
+        self.cursor += text.len();
+        self.cmd_selected = 0;
+        self.composer_follow_cursor = true;
     }
 
     pub fn backspace(&mut self) {
@@ -321,6 +478,7 @@ impl App {
         self.input.drain(prev..self.cursor);
         self.cursor = prev;
         self.cmd_selected = 0;
+        self.composer_follow_cursor = true;
     }
 
     pub fn move_left(&mut self) {
@@ -331,6 +489,7 @@ impl App {
                 .map(|(idx, _)| idx)
                 .unwrap_or(0);
         }
+        self.composer_follow_cursor = true;
     }
 
     pub fn move_right(&mut self) {
@@ -339,6 +498,7 @@ impl App {
         {
             self.cursor += ch.len_utf8();
         }
+        self.composer_follow_cursor = true;
     }
 
     pub fn history_prev(&mut self) {
@@ -353,6 +513,7 @@ impl App {
         self.history_idx = Some(next);
         self.input = self.history[next].clone();
         self.cursor = self.input.len();
+        self.composer_follow_cursor = true;
     }
 
     pub fn history_next(&mut self) {
@@ -369,12 +530,15 @@ impl App {
             self.input = self.history[next].clone();
             self.cursor = self.input.len();
         }
+        self.composer_follow_cursor = true;
     }
 
     pub fn take_input(&mut self) -> String {
         let s = std::mem::take(&mut self.input);
         self.cursor = 0;
         self.history_idx = None;
+        self.composer_scroll = 0;
+        self.composer_follow_cursor = true;
         let trimmed = s.trim().to_string();
         if !trimmed.is_empty() && self.history.last().is_none_or(|last| last != &trimmed) {
             self.history.push(trimmed.clone());
@@ -382,9 +546,23 @@ impl App {
         trimmed
     }
 
+    pub fn scroll_composer(&mut self, amount: i16, max_scroll: u16) {
+        self.composer_follow_cursor = false;
+        self.composer_scroll = if amount.is_negative() {
+            self.composer_scroll.saturating_sub(amount.unsigned_abs())
+        } else {
+            self.composer_scroll
+                .saturating_add(amount as u16)
+                .min(max_scroll)
+        };
+    }
+
     pub fn scroll_transcript_up(&mut self, amount: u16) {
         self.auto_scroll = false;
-        self.scroll_offset = self.scroll_offset.saturating_sub(amount);
+        self.scroll_offset = self
+            .scroll_offset
+            .min(self.transcript_max_scroll)
+            .saturating_sub(amount);
     }
 
     pub fn scroll_transcript_down(&mut self, amount: u16) {
@@ -398,6 +576,183 @@ impl App {
     pub fn jump_to_transcript_bottom(&mut self) {
         self.scroll_offset = self.transcript_max_scroll;
         self.auto_scroll = true;
+    }
+
+    fn scrollbar_thumb_metrics(&self) -> (u16, u16) {
+        let track = self.transcript_scrollbar_rect;
+        if track.height == 0 {
+            return (0, 0);
+        }
+        let visible = track.height;
+        let total = self.transcript_max_scroll.saturating_add(visible);
+        let thumb = if total == 0 {
+            track.height
+        } else {
+            (u32::from(track.height) * u32::from(visible) / u32::from(total))
+                .max(1)
+                .min(u32::from(track.height)) as u16
+        };
+        (thumb, track.height.saturating_sub(thumb))
+    }
+
+    fn set_transcript_scroll_from_thumb_top(&mut self, top: u16, travel: u16) {
+        if travel == 0 || self.transcript_max_scroll == 0 {
+            return;
+        }
+        let top = top.min(travel);
+        self.scroll_offset =
+            ((u32::from(top) * u32::from(self.transcript_max_scroll)) / u32::from(travel)) as u16;
+        self.auto_scroll = self.scroll_offset == self.transcript_max_scroll;
+    }
+
+    pub fn begin_transcript_scrollbar_drag(&mut self, row: u16) {
+        let track = self.transcript_scrollbar_rect;
+        let (thumb, travel) = self.scrollbar_thumb_metrics();
+        if track.height == 0 || travel == 0 || self.transcript_max_scroll == 0 {
+            self.transcript_scrollbar_drag_grab = None;
+            return;
+        }
+        let pointer = row.saturating_sub(track.y).min(track.height - 1);
+        let thumb_top = ((u32::from(self.scroll_offset) * u32::from(travel))
+            / u32::from(self.transcript_max_scroll)) as u16;
+        if pointer >= thumb_top && pointer < thumb_top.saturating_add(thumb) {
+            self.transcript_scrollbar_drag_grab = Some(pointer - thumb_top);
+        } else {
+            let grab = thumb / 2;
+            let top = pointer.saturating_sub(grab).min(travel);
+            self.set_transcript_scroll_from_thumb_top(top, travel);
+            self.transcript_scrollbar_drag_grab = Some(grab);
+        }
+    }
+
+    pub fn drag_transcript_scrollbar_to(&mut self, row: u16) {
+        let track = self.transcript_scrollbar_rect;
+        let (_, travel) = self.scrollbar_thumb_metrics();
+        let Some(grab) = self.transcript_scrollbar_drag_grab else {
+            return;
+        };
+        if track.height == 0 || travel == 0 {
+            return;
+        }
+        let pointer = row.saturating_sub(track.y).min(track.height - 1);
+        self.set_transcript_scroll_from_thumb_top(pointer.saturating_sub(grab), travel);
+    }
+
+    pub fn end_transcript_scrollbar_drag(&mut self) {
+        self.transcript_scrollbar_drag_grab = None;
+    }
+
+    pub fn toggle_tool_output_at(&mut self, position: ratatui::layout::Position) -> bool {
+        let Some(item_idx) = self
+            .tool_output_hit_rects
+            .iter()
+            .find(|(_, rect)| rect.contains(position))
+            .map(|(item_idx, _)| *item_idx)
+        else {
+            return false;
+        };
+        if !self.expanded_tool_outputs.remove(&item_idx) {
+            self.expanded_tool_outputs.insert(item_idx);
+        }
+        true
+    }
+
+    pub fn record_user_message(&mut self, text: String) {
+        if !self.session_meta.title_is_custom && !self.session_has_content {
+            self.session_meta.title = derive_title(&text);
+        }
+        if self.session_meta.model.is_empty() && !self.model.is_empty() {
+            self.session_meta.model = self.model.clone();
+        }
+        self.session_has_content = true;
+        self.session_dirty = true;
+        self.transcript.push(TranscriptItem::User(text.clone()));
+        self.messages.push(ChatMessage {
+            role: "user".into(),
+            content: text,
+        });
+        self.streaming = true;
+        self.streaming_started_at = Some(std::time::Instant::now());
+        self.request_status = Some("Connecting".into());
+        self.auto_scroll = true;
+    }
+
+    pub fn snapshot_session(&mut self) -> SavedSession {
+        self.session_meta.updated_at = unix_now_secs();
+        self.session_meta.message_count = self.messages.len();
+        self.session_meta.total_tokens = self.total_usage.total_tokens;
+        self.session_meta.context_tokens = self.context_tokens;
+        if !self.model.is_empty() {
+            self.session_meta.model = self.model.clone();
+        }
+        SavedSession {
+            meta: self.session_meta.clone(),
+            messages: self.messages.clone(),
+            transcript: self.transcript.clone(),
+            total_usage: self.total_usage.clone(),
+        }
+    }
+
+    pub fn take_persist_snapshot(&mut self) -> Option<SavedSession> {
+        if !self.session_dirty || !self.session_has_content {
+            return None;
+        }
+        self.session_dirty = false;
+        Some(self.snapshot_session())
+    }
+
+    pub fn reset_to_new_session(&mut self, notice: &str) {
+        self.session_meta = SessionMeta::new(
+            generate_session_id(),
+            self.workspace.clone(),
+            self.model.clone(),
+        );
+        self.session_has_content = false;
+        self.session_dirty = false;
+        self.messages.clear();
+        self.transcript.clear();
+        self.total_usage = UsageStats::default();
+        self.context_tokens = 0;
+        self.streaming = false;
+        self.streaming_started_at = None;
+        self.scroll_offset = 0;
+        self.auto_scroll = true;
+        self.transcript
+            .push(TranscriptItem::System(notice.to_string()));
+    }
+
+    pub fn apply_loaded_session(&mut self, saved: SavedSession, notice_suffix: Option<&str>) {
+        let saved_model = saved.meta.model.clone();
+        let title = saved.meta.title.clone();
+        let id = saved.meta.id.clone();
+        self.session_meta = saved.meta;
+        self.messages = saved.messages;
+        self.transcript = saved.transcript;
+        self.total_usage = saved.total_usage;
+        self.context_tokens = self.session_meta.context_tokens;
+        self.session_has_content = !self.messages.is_empty()
+            || self
+                .transcript
+                .iter()
+                .any(|item| matches!(item, TranscriptItem::User(_)));
+        self.session_dirty = false;
+        self.streaming = false;
+        self.streaming_started_at = None;
+        self.scroll_offset = 0;
+        self.auto_scroll = true;
+        if self.model.is_empty() && !saved_model.is_empty() {
+            self.model = saved_model.clone();
+        }
+        let mut msg = format!(
+            "Resumed session {} — \"{}\" ({} msgs)",
+            truncate_id(&id),
+            title,
+            self.messages.len()
+        );
+        if let Some(suffix) = notice_suffix {
+            msg.push_str(&format!(" [{suffix}]"));
+        }
+        self.transcript.push(TranscriptItem::System(msg));
     }
 
     pub fn handle_client_event(&mut self, ev: ClientEvent) {
@@ -417,19 +772,16 @@ impl App {
                     content.push_str(&t);
                 }
             }
-            ClientEvent::RawResponse(raw) => {
-                self.ensure_assistant_tail();
-                if let Some(TranscriptItem::Assistant {
-                    raw: transcript_raw,
-                    ..
-                }) = self.transcript.last_mut()
-                {
-                    transcript_raw.push_str(&raw);
-                }
-            }
             ClientEvent::Usage(u) => {
-                if u.prompt_tokens > 0 {
-                    self.context_tokens = u.prompt_tokens;
+                if !self.turn_has_context_update {
+                    let ctx = if u.total_tokens > 0 {
+                        u.total_tokens
+                    } else {
+                        u.prompt_tokens.saturating_add(u.completion_tokens)
+                    };
+                    if ctx > 0 {
+                        self.context_tokens = ctx;
+                    }
                 }
                 self.total_usage.prompt_tokens += u.prompt_tokens;
                 self.total_usage.completion_tokens += u.completion_tokens;
@@ -438,8 +790,13 @@ impl App {
             ClientEvent::ContextWindowUpdated(limit) => {
                 self.context_window_tokens = Some(limit);
             }
+            ClientEvent::RequestStatus(status) => {
+                self.request_status = Some(status);
+            }
             ClientEvent::StreamDone => {
                 self.streaming = false;
+                self.streaming_started_at = None;
+                self.turn_has_context_update = false;
                 if let Some(TranscriptItem::Assistant { content, .. }) = self.transcript.last()
                     && !content.is_empty()
                 {
@@ -448,16 +805,35 @@ impl App {
                         content: content.clone(),
                     });
                 }
+                if self.session_has_content {
+                    self.session_dirty = true;
+                }
             }
             ClientEvent::StreamError(err) => {
                 self.streaming = false;
+                self.streaming_started_at = None;
+                self.turn_has_context_update = false;
+                if self
+                    .request_status
+                    .as_deref()
+                    .map_or(true, |status| !status.starts_with("Failed"))
+                {
+                    self.request_status = Some("Failed · request error".into());
+                }
                 self.transcript
                     .push(TranscriptItem::System(format!("Error: {err}")));
+                if self.session_has_content {
+                    self.session_dirty = true;
+                }
             }
             ClientEvent::KernelEvents(latest, events) => {
                 self.last_event_seq = latest;
+                let mut changed = false;
                 for ke in events {
-                    self.apply_kernel_event(ke);
+                    changed |= self.apply_kernel_event(ke);
+                }
+                if changed && self.session_has_content && !self.streaming {
+                    self.session_dirty = true;
                 }
             }
             ClientEvent::AgentsUpdated(snap) => {
@@ -468,6 +844,16 @@ impl App {
             }
             ClientEvent::PullNetResult(msg) => {
                 self.transcript.push(TranscriptItem::System(msg));
+            }
+            ClientEvent::PullNetFinished(msg) => {
+                self.sub_groups = crate::subs::load_local_groups();
+                if self.sub_groups.is_empty() {
+                    self.selected_group = 0;
+                } else if self.selected_group >= self.sub_groups.len() {
+                    self.selected_group = self.sub_groups.len() - 1;
+                }
+                self.selected_node = 0;
+                self.net_notice = Some(msg);
             }
             ClientEvent::NodeTested {
                 group,
@@ -491,21 +877,28 @@ impl App {
             self.transcript.push(TranscriptItem::Assistant {
                 reasoning: String::new(),
                 content: String::new(),
-                raw: String::new(),
             });
         }
     }
 
-    fn apply_kernel_event(&mut self, ke: KernelEvent) {
+    fn apply_kernel_event(&mut self, ke: KernelEvent) -> bool {
         match ke.kind.as_str() {
             "tool_start" => {
+                let args = if !ke.args.is_empty() {
+                    ke.args
+                } else {
+                    ke.output
+                };
                 self.transcript.push(TranscriptItem::Tool {
+                    run_id: ke.run_id,
                     agent_id: ke.agent_id,
                     name: ke.name,
-                    output: ke.output,
+                    args,
+                    output: String::new(),
                     ok: true,
                     finished: false,
                 });
+                true
             }
             "tool_result" => {
                 if let Some(TranscriptItem::Tool {
@@ -514,27 +907,70 @@ impl App {
                     finished,
                     ..
                 }) = self.transcript.iter_mut().rev().find(|item| {
-                    matches!(item, TranscriptItem::Tool { name, finished: false, .. } if *name == ke.name)
+                    matches!(
+                        item,
+                        TranscriptItem::Tool {
+                            run_id,
+                            agent_id,
+                            name,
+                            finished: false,
+                            ..
+                        } if *name == ke.name
+                            && *agent_id == ke.agent_id
+                            && *run_id == ke.run_id
+                    )
                 }) {
                     *output = ke.output;
                     *ok = ke.ok;
                     *finished = true;
                 } else {
                     self.transcript.push(TranscriptItem::Tool {
+                        run_id: ke.run_id,
                         agent_id: ke.agent_id,
                         name: ke.name,
+                        args: String::new(),
                         output: ke.output,
                         ok: ke.ok,
                         finished: true,
                     });
                 }
+                true
+            }
+            "usage" => {
+                let changed = ke.context_tokens > 0 && self.context_tokens != ke.context_tokens;
+                if ke.context_tokens > 0 {
+                    self.context_tokens = ke.context_tokens;
+                    self.turn_has_context_update = true;
+                }
+                changed
             }
             "compaction" => {
+                if let Some(after) = parse_compaction_tokens(&ke.output) {
+                    self.context_tokens = after;
+                    self.turn_has_context_update = true;
+                }
                 self.transcript
                     .push(TranscriptItem::System(format!("[compact] {}", ke.output)));
+                true
             }
-            _ => {}
+            _ => false,
         }
+    }
+}
+
+fn parse_compaction_tokens(output: &str) -> Option<u64> {
+    let idx = output.find("est_tokens=")?;
+    let rest = &output[idx + "est_tokens=".len()..];
+    let arrow = rest.find("->")?;
+    let after_str = &rest[arrow + 2..];
+    let digits: String = after_str
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
     }
 }
 
@@ -593,5 +1029,193 @@ mod tests {
             resolve_model("explicit-model", Some(&config)),
             "explicit-model"
         );
+    }
+
+    #[test]
+    fn lazy_session_skips_empty_persist_and_saves_after_user_prompt() {
+        let mut app = App::new(
+            "gpt-4o".into(),
+            "http://127.0.0.1:4221/v1".into(),
+            "http://127.0.0.1:4221".into(),
+        );
+        assert!(app.take_persist_snapshot().is_none());
+
+        app.record_user_message("Hello world\nsecond line".into());
+        assert_eq!(app.session_meta.title, "Hello world");
+        let snap = app.take_persist_snapshot().expect("should emit snapshot");
+        assert_eq!(snap.messages.len(), 1);
+        assert!(app.take_persist_snapshot().is_none());
+
+        app.handle_client_event(ClientEvent::TextDelta("Hi!".into()));
+        app.handle_client_event(ClientEvent::StreamDone);
+        let snap2 = app
+            .take_persist_snapshot()
+            .expect("should save after stream done");
+        assert_eq!(snap2.messages.len(), 2);
+        assert_eq!(snap2.meta.message_count, 2);
+
+        let prev_id = app.session_meta.id.clone();
+        app.reset_to_new_session("new");
+        assert_ne!(app.session_meta.id, prev_id);
+        assert!(!app.session_has_content);
+        assert!(app.take_persist_snapshot().is_none());
+
+        app.apply_loaded_session(snap2, None);
+        assert_eq!(app.session_meta.id, prev_id);
+        assert_eq!(app.messages.len(), 2);
+        assert!(app.session_has_content);
+        assert!(!app.session_dirty);
+    }
+
+    #[test]
+    fn pasted_text_is_inserted_at_cursor_with_normalized_newlines() {
+        let mut app = App::new(
+            "gpt-4o".into(),
+            "http://127.0.0.1:4221/v1".into(),
+            "http://127.0.0.1:4221".into(),
+        );
+        app.insert_text("前后");
+        app.move_left();
+        app.insert_text("中文\r\n输入");
+
+        assert_eq!(app.input, "前中文\n输入后");
+        assert_eq!(app.cursor, "前中文\n输入".len());
+        assert!(app.composer_follow_cursor);
+    }
+
+    #[test]
+    fn resume_keeps_active_channel_model_when_configured() {
+        let mut app = App::new(
+            "active-model".into(),
+            "http://127.0.0.1:4221/v1".into(),
+            "http://127.0.0.1:4221".into(),
+        );
+        let mut meta =
+            SessionMeta::new("old-1".into(), app.workspace.clone(), "stale-model".into());
+        meta.title = "Old chat".into();
+        let saved = SavedSession {
+            meta,
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            transcript: vec![TranscriptItem::User("hi".into())],
+            total_usage: UsageStats::default(),
+        };
+        app.apply_loaded_session(saved, None);
+        assert_eq!(app.model, "active-model");
+        assert_eq!(app.session_meta.model, "stale-model");
+    }
+
+    #[test]
+    fn compaction_and_usage_kernel_events_update_context_tokens() {
+        let mut app = App::new(
+            "m".into(),
+            "http://127.0.0.1:4221/v1".into(),
+            "http://127.0.0.1:4221".into(),
+        );
+        app.context_tokens = 100_000;
+        app.context_window_tokens = Some(100_000);
+
+        // 1. 收到 compaction 事件应立即把 ctx 降下来
+        app.handle_client_event(ClientEvent::KernelEvents(
+            1,
+            vec![KernelEvent {
+                seq: 1,
+                run_id: "r1".into(),
+                agent_id: "default".into(),
+                kind: "compaction".into(),
+                name: String::new(),
+                args: String::new(),
+                output: "compacted messages 18 -> 5 (pruned_tools=3, truncated=0, freed_bytes=40000, est_tokens=98000->12500)".into(),
+                ok: true,
+                context_tokens: 0,
+            }],
+        ));
+        assert_eq!(app.context_tokens, 12_500);
+
+        // 2. 收到单步 usage 内核事件应更新为最新真实上下文大小
+        app.handle_client_event(ClientEvent::KernelEvents(
+            2,
+            vec![KernelEvent {
+                seq: 2,
+                run_id: "r1".into(),
+                agent_id: "default".into(),
+                kind: "usage".into(),
+                name: String::new(),
+                args: String::new(),
+                output: String::new(),
+                ok: true,
+                context_tokens: 14_200,
+            }],
+        ));
+        assert_eq!(app.context_tokens, 14_200);
+
+        // 3. 流末尾累加的 ClientEvent::Usage 不应把 ctx 重新覆盖回 290k（100%），但 total_usage 仍正常累加
+        app.handle_client_event(ClientEvent::Usage(UsageStats {
+            prompt_tokens: 280_000,
+            completion_tokens: 10_000,
+            total_tokens: 290_000,
+        }));
+        assert_eq!(app.context_tokens, 14_200);
+        assert_eq!(app.total_usage.total_tokens, 290_000);
+
+        // 4. StreamDone 后重置标记，下一轮如果没有内核事件仍能正常回退到 ClientEvent::Usage
+        app.handle_client_event(ClientEvent::StreamDone);
+        app.handle_client_event(ClientEvent::Usage(UsageStats {
+            prompt_tokens: 20_000,
+            completion_tokens: 500,
+            total_tokens: 20_500,
+        }));
+        assert_eq!(app.context_tokens, 20_500);
+    }
+
+    #[test]
+    fn tool_results_match_their_run_when_names_repeat() {
+        let mut app = App::new(
+            "m".into(),
+            "http://127.0.0.1:4221/v1".into(),
+            "http://127.0.0.1:4221".into(),
+        );
+        let event = |run_id: &str, kind: &str, output: &str| KernelEvent {
+            seq: 0,
+            run_id: run_id.into(),
+            agent_id: "default".into(),
+            kind: kind.into(),
+            name: "same-tool".into(),
+            args: String::new(),
+            output: output.into(),
+            ok: true,
+            context_tokens: 0,
+        };
+        app.handle_client_event(ClientEvent::KernelEvents(
+            2,
+            vec![
+                event("run-a", "tool_start", ""),
+                event("run-b", "tool_start", ""),
+            ],
+        ));
+        app.handle_client_event(ClientEvent::KernelEvents(
+            4,
+            vec![
+                event("run-b", "tool_result", "output-b"),
+                event("run-a", "tool_result", "output-a"),
+            ],
+        ));
+
+        let outputs = app
+            .transcript
+            .iter()
+            .filter_map(|item| match item {
+                TranscriptItem::Tool {
+                    run_id,
+                    output,
+                    finished,
+                    ..
+                } if *finished => Some((run_id.as_str(), output.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(outputs, [("run-a", "output-a"), ("run-b", "output-b")]);
     }
 }

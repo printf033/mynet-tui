@@ -1,7 +1,85 @@
 use futures_util::StreamExt;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
+
+pub type RunIdRegistry = Arc<Mutex<VecDeque<String>>>;
+
+fn remember_run_id(registry: &RunIdRegistry, run_id: &str) {
+    let mut ids = registry.lock().unwrap_or_else(|error| error.into_inner());
+    if ids.iter().any(|known| known == run_id) {
+        return;
+    }
+    ids.push_back(run_id.to_string());
+    while ids.len() > 64 {
+        ids.pop_front();
+    }
+}
+
+pub fn format_elapsed(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds == 0 {
+        format!("{}ms", duration.as_millis())
+    } else if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+fn send_request_status(
+    tx: &UnboundedSender<ClientEvent>,
+    started: Instant,
+    status: impl AsRef<str>,
+) {
+    let _ = tx.send(ClientEvent::RequestStatus(format!(
+        "{} · {}",
+        status.as_ref(),
+        format_elapsed(started.elapsed())
+    )));
+}
+
+pub fn register_descendant_run_ids(registry: &RunIdRegistry, sessions: &[AgentRunInfo]) {
+    let mut ids = registry.lock().unwrap_or_else(|error| error.into_inner());
+    loop {
+        let descendants = sessions
+            .iter()
+            .filter(|session| {
+                !session.parent_run_id.is_empty() && ids.contains(&session.parent_run_id)
+            })
+            .map(|session| session.id.clone())
+            .filter(|run_id| !ids.contains(run_id))
+            .collect::<Vec<_>>();
+        if descendants.is_empty() {
+            break;
+        }
+        for run_id in descendants {
+            if ids.contains(&run_id) {
+                continue;
+            }
+            ids.push_back(run_id);
+            while ids.len() > 64 {
+                ids.pop_front();
+            }
+        }
+    }
+}
+
+pub fn filter_owned_run_events(
+    events: Vec<KernelEvent>,
+    registry: &RunIdRegistry,
+) -> Vec<KernelEvent> {
+    let ids = registry.lock().unwrap_or_else(|error| error.into_inner());
+    events
+        .into_iter()
+        .filter(|event| ids.contains(&event.run_id))
+        .collect()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -9,7 +87,7 @@ pub struct ChatMessage {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UsageStats {
     #[serde(default)]
     pub prompt_tokens: u64,
@@ -43,6 +121,19 @@ pub struct AgentsSnapshot {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct AgentRunInfo {
+    pub id: String,
+    #[serde(default, rename = "parentRunId")]
+    pub parent_run_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentSessionsSnapshot {
+    #[serde(default)]
+    sessions: Vec<AgentRunInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct KernelEvent {
     pub seq: u64,
     #[serde(default, rename = "runId")]
@@ -54,9 +145,13 @@ pub struct KernelEvent {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub args: String,
+    #[serde(default)]
     pub output: String,
     #[serde(default)]
     pub ok: bool,
+    #[serde(default, rename = "contextTokens")]
+    pub context_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,15 +187,16 @@ pub struct NetworkSnapshot {
 pub enum ClientEvent {
     ReasoningDelta(String),
     TextDelta(String),
-    RawResponse(String),
     Usage(UsageStats),
     ContextWindowUpdated(u64),
+    RequestStatus(String),
     StreamDone,
     StreamError(String),
     KernelEvents(u64, Vec<KernelEvent>),
     AgentsUpdated(AgentsSnapshot),
     NetworkUpdated(NetworkSnapshot),
     PullNetResult(String),
+    PullNetFinished(String),
     NodeTested {
         group: String,
         node: String,
@@ -249,6 +345,9 @@ impl MynetClient {
         if let Some(n) = context_limit_from_value(&val) {
             return Ok(n);
         }
+        if let Some(n) = infer_context_window_for_model(model) {
+            return Ok(n);
+        }
         Err("model context window metadata not found".to_string())
     }
 
@@ -266,6 +365,23 @@ impl MynetClient {
         }
         resp.json::<AgentsSnapshot>()
             .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn fetch_agent_sessions(&self) -> Result<Vec<AgentRunInfo>, String> {
+        let resp = self
+            .http
+            .get(format!("{}/agent/sessions", self.clash_base))
+            .headers(self.clash_headers())
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        resp.json::<AgentSessionsSnapshot>()
+            .await
+            .map(|snapshot| snapshot.sessions)
             .map_err(|e| e.to_string())
     }
 
@@ -392,8 +508,11 @@ impl MynetClient {
         model: String,
         messages: Vec<ChatMessage>,
         tx: UnboundedSender<ClientEvent>,
+        run_ids: RunIdRegistry,
     ) {
+        const MAX_RETRIES: usize = 3;
         let url = format!("{}/chat/completions", self.openai_base);
+        let request_started = Instant::now();
         let body = serde_json::json!({
             "model": model,
             "messages": messages,
@@ -401,100 +520,224 @@ impl MynetClient {
             "stream_options": { "include_usage": true },
         });
 
-        let resp = match self
-            .http
-            .post(&url)
-            .headers(self.openai_headers())
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = tx.send(ClientEvent::StreamError(format!("request failed: {e}")));
-                return;
-            }
-        };
-
-        let status = resp.status();
-        let response_headers = resp
-            .headers()
-            .iter()
-            .map(|(name, value)| {
-                format!("{}: {}", name, value.to_str().unwrap_or("?binary?"))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let _ = tx.send(ClientEvent::RawResponse(format!(
-            "HTTP {status}\n{response_headers}\n\n"
-        )));
-
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let _ = tx.send(ClientEvent::RawResponse(text.clone()));
-            let _ = tx.send(ClientEvent::StreamError(format!("HTTP {status}: {text}")));
-            return;
-        }
-
-        let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
-
-        while let Some(chunk_res) = stream.next().await {
-            let bytes = match chunk_res {
-                Ok(b) => b,
+        for attempt in 0..=MAX_RETRIES {
+            let mut emitted_any_delta = false;
+            let mut registered_run_id = None;
+            let mut reported_streaming = false;
+            send_request_status(
+                &tx,
+                request_started,
+                format!("Connecting · attempt {}/{}", attempt + 1, MAX_RETRIES + 1),
+            );
+            let resp = match self
+                .http
+                .post(&url)
+                .headers(self.openai_headers())
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
                 Err(e) => {
-                    let _ = tx.send(ClientEvent::StreamError(format!("stream error: {e}")));
+                    if attempt < MAX_RETRIES {
+                        let delay_ms = 500u64 << attempt;
+                        let label = if e.is_timeout() {
+                            "Connection timed out"
+                        } else {
+                            "Connection failed"
+                        };
+                        send_request_status(
+                            &tx,
+                            request_started,
+                            format!(
+                                "{label} · retry {}/{} in {}ms",
+                                attempt + 1,
+                                MAX_RETRIES,
+                                delay_ms
+                            ),
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    let label = if e.is_timeout() {
+                        "Failed · connection timeout"
+                    } else {
+                        "Failed · connection error"
+                    };
+                    send_request_status(&tx, request_started, label);
+                    let _ = tx.send(ClientEvent::StreamError(format!("request failed: {e}")));
                     return;
                 }
             };
-            buf.push_str(&String::from_utf8_lossy(&bytes));
 
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim_end_matches('\r').to_string();
-                buf.drain(..=pos);
-                let _ = tx.send(ClientEvent::RawResponse(format!("{line}\n")));
-
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data.is_empty() {
+            let status = resp.status();
+            let peer = resp
+                .remote_addr()
+                .map(|address| address.to_string())
+                .unwrap_or_else(|| "peer unknown".to_string());
+            send_request_status(
+                &tx,
+                request_started,
+                format!("Connected · {peer} · HTTP {}", status.as_u16()),
+            );
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                let retryable = matches!(status.as_u16(), 429 | 502 | 503 | 504 | 520..=524);
+                if retryable && attempt < MAX_RETRIES {
+                    let delay_ms = 500u64 << attempt;
+                    send_request_status(
+                        &tx,
+                        request_started,
+                        format!(
+                            "HTTP {} · retry {}/{} in {}ms",
+                            status.as_u16(),
+                            attempt + 1,
+                            MAX_RETRIES,
+                            delay_ms
+                        ),
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     continue;
                 }
-                if data == "[DONE]" {
-                    let _ = tx.send(ClientEvent::StreamDone);
-                    return;
-                }
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                    if let Some(err_msg) = v["error"]["message"].as_str() {
-                        let _ = tx.send(ClientEvent::StreamError(err_msg.to_string()));
+                send_request_status(
+                    &tx,
+                    request_started,
+                    format!("Failed · HTTP {}", status.as_u16()),
+                );
+                let _ = tx.send(ClientEvent::StreamError(format!("HTTP {status}: {text}")));
+                return;
+            }
+
+            let mut stream = resp.bytes_stream();
+            let mut buf = String::new();
+            let mut should_retry = false;
+
+            while let Some(chunk_res) = stream.next().await {
+                let bytes = match chunk_res {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if !emitted_any_delta && attempt < MAX_RETRIES {
+                            let delay_ms = 500u64 << attempt;
+                            send_request_status(
+                                &tx,
+                                request_started,
+                                format!(
+                                    "Stream interrupted · retry {}/{} in {}ms",
+                                    attempt + 1,
+                                    MAX_RETRIES,
+                                    delay_ms
+                                ),
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            should_retry = true;
+                            break;
+                        }
+                        send_request_status(&tx, request_started, "Failed · stream interrupted");
+                        let _ = tx.send(ClientEvent::StreamError(format!("stream error: {e}")));
                         return;
                     }
-                    if let Some(choices) = v["choices"].as_array()
-                        && let Some(c0) = choices.first()
-                    {
-                        if let Some(r) = c0["delta"]["reasoning_content"]
-                            .as_str()
-                            .or_else(|| c0["delta"]["reasoning"].as_str())
-                            && !r.is_empty()
-                        {
-                            let _ = tx.send(ClientEvent::ReasoningDelta(r.to_string()));
-                        }
-                        if let Some(t) = c0["delta"]["content"].as_str()
-                            && !t.is_empty()
-                        {
-                            let _ = tx.send(ClientEvent::TextDelta(t.to_string()));
-                        }
+                };
+                if !reported_streaming {
+                    send_request_status(
+                        &tx,
+                        request_started,
+                        format!("Streaming · {peer} · HTTP {}", status.as_u16()),
+                    );
+                    reported_streaming = true;
+                }
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+
+                while let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim_end_matches('\r').to_string();
+                    buf.drain(..=pos);
+
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let data = data.trim();
+                    if data.is_empty() {
+                        continue;
                     }
-                    if v["usage"].is_object()
-                        && let Ok(u) = serde_json::from_value::<UsageStats>(v["usage"].clone())
-                    {
-                        let _ = tx.send(ClientEvent::Usage(u));
+                    if data == "[DONE]" {
+                        send_request_status(
+                            &tx,
+                            request_started,
+                            format!("Completed · {peer} · HTTP {}", status.as_u16()),
+                        );
+                        let _ = tx.send(ClientEvent::StreamDone);
+                        return;
+                    }
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                        if let Some(run_id) = v["id"].as_str()
+                            && !run_id.is_empty()
+                            && registered_run_id.as_deref() != Some(run_id)
+                        {
+                            remember_run_id(&run_ids, run_id);
+                            registered_run_id = Some(run_id.to_string());
+                        }
+                        if let Some(err_msg) = v["error"]["message"].as_str() {
+                            let is_timeout = err_msg.to_ascii_lowercase().contains("timed out");
+                            if is_timeout && !emitted_any_delta && attempt < MAX_RETRIES {
+                                let delay_ms = 500u64 << attempt;
+                                send_request_status(
+                                    &tx,
+                                    request_started,
+                                    format!(
+                                        "Response timed out · retry {}/{} in {}ms",
+                                        attempt + 1,
+                                        MAX_RETRIES,
+                                        delay_ms
+                                    ),
+                                );
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                    .await;
+                                should_retry = true;
+                                break;
+                            }
+                            send_request_status(&tx, request_started, "Failed · response error");
+                            let _ = tx.send(ClientEvent::StreamError(err_msg.to_string()));
+                            return;
+                        }
+                        if let Some(choices) = v["choices"].as_array()
+                            && let Some(c0) = choices.first()
+                        {
+                            if let Some(r) = c0["delta"]["reasoning_content"]
+                                .as_str()
+                                .or_else(|| c0["delta"]["reasoning"].as_str())
+                                && !r.is_empty()
+                            {
+                                emitted_any_delta = true;
+                                let _ = tx.send(ClientEvent::ReasoningDelta(r.to_string()));
+                            }
+                            if let Some(t) = c0["delta"]["content"].as_str()
+                                && !t.is_empty()
+                            {
+                                emitted_any_delta = true;
+                                let _ = tx.send(ClientEvent::TextDelta(t.to_string()));
+                            }
+                        }
+                        if v["usage"].is_object()
+                            && let Ok(u) = serde_json::from_value::<UsageStats>(v["usage"].clone())
+                        {
+                            let _ = tx.send(ClientEvent::Usage(u));
+                        }
                     }
                 }
+                if should_retry {
+                    break;
+                }
             }
+            if should_retry {
+                continue;
+            }
+            send_request_status(
+                &tx,
+                request_started,
+                format!("Completed · {peer} · HTTP {}", status.as_u16()),
+            );
+            let _ = tx.send(ClientEvent::StreamDone);
+            return;
         }
-        let _ = tx.send(ClientEvent::StreamDone);
     }
 
     pub async fn pull_subscription_to_local(&self, url_arg: &str) -> String {
@@ -610,5 +853,156 @@ impl MynetClient {
         } else {
             Err(format!("HTTP {status}: {text}"))
         }
+    }
+}
+
+/// Infer a model's context window following Codewhale's strategy:
+/// 1) known model family catalog, 2) explicit `Nk` suffix hint (8..=1024).
+pub fn infer_context_window_for_model(model: &str) -> Option<u64> {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return None;
+    }
+
+    if let Some(n) = explicit_context_window_hint(&m) {
+        return Some(n);
+    }
+
+    if m.starts_with("gemini-") {
+        return Some(1_048_576);
+    }
+    if m.starts_with("claude-") {
+        return Some(200_000);
+    }
+    if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+        return Some(200_000);
+    }
+    if m.starts_with("gpt-4o")
+        || m.starts_with("gpt-4-turbo")
+        || m.starts_with("gpt-4.1")
+        || m.starts_with("gpt-5")
+    {
+        return Some(128_000);
+    }
+    if m.starts_with("deepseek-v4") {
+        return Some(1_000_000);
+    }
+    if m.starts_with("deepseek-") {
+        return Some(128_000);
+    }
+    if m.starts_with("qwen") {
+        return Some(128_000);
+    }
+    None
+}
+
+/// Parse an explicit `_Nk` / `-Nk` context-window hint from a model name.
+/// Returns the window in tokens for `N` in `8..=1024`.
+fn explicit_context_window_hint(model_lower: &str) -> Option<u64> {
+    let bytes = model_lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'k' {
+                continue;
+            }
+            let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let after_ok = i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_alphanumeric();
+            if !before_ok || !after_ok {
+                continue;
+            }
+            if let Ok(kilo_tokens) = model_lower[start..i].parse::<u64>()
+                && (8..=1024).contains(&kilo_tokens)
+            {
+                return Some(kilo_tokens.saturating_mul(1000));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_time_uses_compact_running_clock_format() {
+        assert_eq!(format_elapsed(Duration::from_millis(850)), "850ms");
+        assert_eq!(format_elapsed(Duration::from_secs(12)), "12s");
+        assert_eq!(format_elapsed(Duration::from_secs(246)), "4m 06s");
+        assert_eq!(format_elapsed(Duration::from_secs(3_726)), "1h 02m");
+    }
+
+    #[test]
+    fn telemetry_events_are_filtered_to_this_tuis_run_ids() {
+        let registry = Arc::new(Mutex::new(VecDeque::from(["owned".to_string()])));
+        let make_event = |run_id: &str| KernelEvent {
+            seq: 0,
+            run_id: run_id.into(),
+            agent_id: "default".into(),
+            kind: "tool_start".into(),
+            name: "test".into(),
+            args: String::new(),
+            output: String::new(),
+            ok: true,
+            context_tokens: 0,
+        };
+        let events =
+            filter_owned_run_events(vec![make_event("other"), make_event("owned")], &registry);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].run_id, "owned");
+    }
+
+    #[test]
+    fn telemetry_registry_includes_descendants_but_not_other_tuis_runs() {
+        let registry = Arc::new(Mutex::new(VecDeque::from(["owned".to_string()])));
+        let sessions = [
+            AgentRunInfo {
+                id: "child".into(),
+                parent_run_id: "owned".into(),
+            },
+            AgentRunInfo {
+                id: "grandchild".into(),
+                parent_run_id: "child".into(),
+            },
+            AgentRunInfo {
+                id: "other".into(),
+                parent_run_id: "foreign".into(),
+            },
+        ];
+        register_descendant_run_ids(&registry, &sessions);
+        let ids = registry.lock().unwrap();
+        assert!(ids.contains(&"child".to_string()));
+        assert!(ids.contains(&"grandchild".to_string()));
+        assert!(!ids.contains(&"other".to_string()));
+    }
+
+    #[test]
+    fn infers_context_window_like_codewhale() {
+        assert_eq!(
+            infer_context_window_for_model("gemini-2.5-pro"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            infer_context_window_for_model("claude-3-7-sonnet"),
+            Some(200_000)
+        );
+        assert_eq!(infer_context_window_for_model("gpt-4o"), Some(128_000));
+        assert_eq!(
+            infer_context_window_for_model("deepseek-v4"),
+            Some(1_000_000)
+        );
+        assert_eq!(infer_context_window_for_model("my-model-32k"), Some(32_000));
+        assert_eq!(
+            infer_context_window_for_model("custom_128k_chat"),
+            Some(128_000)
+        );
+        assert_eq!(infer_context_window_for_model("unknown-model"), None);
     }
 }

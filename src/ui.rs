@@ -3,7 +3,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Cell, List, ListItem, Padding, Paragraph, Row, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Table, Wrap,
+};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -75,18 +78,43 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             render_channels(frame, app, ch_area);
             render_footer(frame, app, chunks[3]);
         }
+        ViewMode::Sessions => {
+            let sessions_area = Rect::new(
+                chunks[1].x,
+                chunks[1].y,
+                chunks[1].width,
+                chunks[1].height + chunks[2].height,
+            );
+            render_sessions(frame, app, sessions_area);
+            render_footer(frame, app, chunks[3]);
+        }
     }
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let status = if app.streaming {
         let sp = SPINNER[app.spinner_tick % SPINNER.len()];
+        let elapsed = app
+            .streaming_started_at
+            .map(|started| started.elapsed())
+            .unwrap_or_default();
+        let connection = app.request_status.as_deref().unwrap_or("Connecting");
         Span::styled(
-            format!(" {sp} thinking "),
+            format!(
+                " {sp} Working {} · {connection} ",
+                crate::client::format_elapsed(elapsed)
+            ),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )
+    } else if let Some(request_status) = app.request_status.as_deref() {
+        let color = if request_status.starts_with("Failed") {
+            Color::Red
+        } else {
+            Color::Green
+        };
+        Span::styled(format!(" ● {request_status} "), Style::default().fg(color))
     } else {
         Span::styled(" ● ready ", Style::default().fg(Color::Green))
     };
@@ -282,9 +310,11 @@ fn render_markdown_lines(content: &str) -> Vec<Line<'static>> {
 
 fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     app.transcript_rect = area;
-    let mut lines: Vec<Line> = Vec::new();
+    app.tool_output_hit_rects.clear();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut output_ranges: Vec<(usize, usize, usize)> = Vec::new();
 
-    for item in &app.transcript {
+    for (item_idx, item) in app.transcript.iter().enumerate() {
         match item {
             TranscriptItem::User(text) => {
                 for (i, l) in text.lines().enumerate() {
@@ -297,7 +327,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            l,
+                            l.to_string(),
                             Style::default()
                                 .fg(Color::White)
                                 .add_modifier(Modifier::BOLD),
@@ -307,59 +337,26 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                 lines.push(Line::raw(""));
             }
             TranscriptItem::Assistant {
-                reasoning,
-                content,
-                raw,
+                reasoning, content, ..
             } => {
                 if !reasoning.is_empty() {
-                    for (i, l) in reasoning.lines().enumerate() {
-                        let prefix = if i == 0 { "  💭 " } else { "     " };
-                        lines.push(Line::from(vec![
-                            Span::styled(prefix, Style::default().fg(Color::Gray)),
-                            Span::styled(
-                                l,
-                                Style::default()
-                                    .fg(Color::Gray)
-                                    .add_modifier(Modifier::ITALIC),
-                            ),
-                        ]));
-                    }
+                    lines.push(Line::from(Span::styled(
+                        "  💭 ",
+                        Style::default().fg(Color::Gray),
+                    )));
+                    lines.extend(render_markdown_lines(reasoning));
                 }
                 lines.extend(render_markdown_lines(content));
-                if !raw.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "  ── RAW NETWORK RESPONSE ──",
-                        Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
-                    )));
-                    let raw_lines = raw.lines();
-                    let visible_lines = if app.show_raw_response { usize::MAX } else { 6 };
-                    for raw_line in raw_lines.clone().take(visible_lines) {
-                        let clipped: String = raw_line.chars().take(180).collect();
-                        lines.push(Line::from(Span::styled(
-                            format!("  {clipped}"),
-                            Style::default().fg(Color::DarkGray),
-                        )));
-                    }
-                    if !app.show_raw_response || raw_lines.clone().skip(visible_lines).next().is_some() {
-                        lines.push(Line::from(Span::styled(
-                            "  … press F6 or /raw to show full response",
-                            Style::default().fg(Color::Yellow),
-                        )));
-                    } else if app.show_raw_response {
-                        lines.push(Line::from(Span::styled(
-                            "  press F6 or /raw to collapse",
-                            Style::default().fg(Color::Yellow),
-                        )));
-                    }
-                }
                 lines.push(Line::raw(""));
             }
             TranscriptItem::Tool {
                 agent_id,
                 name,
+                args: _,
                 output,
                 ok,
                 finished,
+                ..
             } => {
                 let badge = if !*finished {
                     Span::styled(" [running]", Style::default().fg(Color::Yellow))
@@ -379,13 +376,42 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                     badge,
                 ]));
                 if !output.is_empty() {
-                    let preview: String = output.lines().take(3).collect::<Vec<_>>().join(" | ");
-                    let clipped: String = preview.chars().take(140).collect();
-                    lines.push(Line::from(Span::styled(
-                        format!("    {clipped}"),
-                        Style::default().fg(Color::DarkGray),
-                    )));
+                    let output_lines: Vec<&str> = output.lines().collect();
+                    let expanded = app.expanded_tool_outputs.contains(&item_idx);
+                    let visible = if expanded {
+                        output_lines.len()
+                    } else {
+                        output_lines.len().min(2)
+                    };
+                    let output_start = lines.len();
+                    for line in output_lines.iter().take(visible) {
+                        let color = if !*finished || !*ok {
+                            Color::Red
+                        } else {
+                            Color::Gray
+                        };
+                        lines.push(Line::from(Span::styled(
+                            format!("    {line}"),
+                            Style::default().fg(color),
+                        )));
+                    }
+                    if output_lines.len() > 2 {
+                        let hint = if expanded {
+                            "    [click to collapse]".to_string()
+                        } else {
+                            format!(
+                                "    ... {} more lines (click to expand)",
+                                output_lines.len() - 2
+                            )
+                        };
+                        lines.push(Line::from(Span::styled(
+                            hint,
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                    output_ranges.push((item_idx, output_start, lines.len()));
                 }
+                lines.push(Line::raw(""));
             }
             TranscriptItem::System(msg) => {
                 lines.push(Line::from(Span::styled(
@@ -397,38 +423,87 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    let inner_width = area.width.saturating_sub(2).max(1);
+    let inner_width = area.width.saturating_sub(3).max(1);
     let inner_height = area.height.saturating_sub(2);
-
+    let mut visual_offsets = Vec::with_capacity(lines.len() + 1);
+    let mut visual_line_count = 0usize;
+    for line in &lines {
+        visual_offsets.push(visual_line_count);
+        let line_width = line
+            .spans
+            .iter()
+            .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
+            .sum::<usize>();
+        visual_line_count += line_width.max(1).div_ceil(inner_width as usize);
+    }
+    visual_offsets.push(visual_line_count);
     let para = Paragraph::new(lines)
         .block(
             Block::default()
                 .title(" Transcript ")
                 .borders(Borders::ALL)
+                .padding(Padding::right(1))
                 .border_style(Style::default().fg(Color::DarkGray)),
         )
         .wrap(Wrap { trim: false });
-
-    let total_lines = para.line_count(inner_width) as u16;
+    let total_visual_lines = visual_line_count;
+    let total_lines = total_visual_lines.min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner_height);
     app.transcript_max_scroll = max_scroll;
     if app.auto_scroll {
         app.scroll_offset = max_scroll;
-    } else if app.scroll_offset > max_scroll {
-        app.scroll_offset = max_scroll;
+    } else {
+        app.scroll_offset = app.scroll_offset.min(max_scroll);
     }
-
     if app.scroll_offset == max_scroll {
         app.auto_scroll = true;
     }
 
-    let para = para.scroll((app.scroll_offset, 0));
-    frame.render_widget(para, area);
+    let scroll = app.scroll_offset;
+    for (idx, start, end) in output_ranges {
+        let start = visual_offsets[start].min(u16::MAX as usize) as u16;
+        let end = visual_offsets[end].min(u16::MAX as usize) as u16;
+        if end <= scroll {
+            continue;
+        }
+        let top = start.saturating_sub(scroll);
+        let bottom = end.saturating_sub(scroll).min(inner_height);
+        if bottom > top && top < inner_height {
+            app.tool_output_hit_rects.push((
+                idx,
+                Rect::new(area.x + 1, area.y + 1 + top, inner_width, bottom - top),
+            ));
+        }
+    }
+    frame.render_widget(para.scroll((scroll, 0)), area);
+    if area.width >= 4 && inner_height > 0 {
+        let scrollbar_area = Rect::new(area.x + area.width - 2, area.y + 1, 1, inner_height);
+        app.transcript_scrollbar_rect = scrollbar_area;
+        if total_lines > inner_height {
+            let scroll_range = usize::from(max_scroll);
+            let mut state = ScrollbarState::new(scroll_range.saturating_add(1))
+                .position(scroll as usize)
+                .viewport_content_length(inner_height as usize);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .track_symbol(Some("│"))
+                    .thumb_symbol("┃")
+                    .track_style(Style::default().fg(Color::DarkGray))
+                    .thumb_style(Style::default().fg(Color::Cyan)),
+                scrollbar_area,
+                &mut state,
+            );
+        }
+    } else {
+        app.transcript_scrollbar_rect = Rect::default();
+    }
 
     if !app.auto_scroll && area.width >= 12 && area.height >= 3 {
         let button_width = 10;
         let button_area = Rect::new(
-            area.x + area.width - button_width - 1,
+            area.x + area.width - button_width - 2,
             area.y + area.height - 2,
             button_width,
             1,
@@ -448,30 +523,282 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+fn render_sessions(frame: &mut Frame, app: &mut App, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(3)])
+        .split(area);
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+        .split(rows[0]);
+    let picker = &mut app.session_picker;
+    let list_height = panes[0].height.saturating_sub(2) as usize;
+    let visible_sessions = (list_height / 2).max(1);
+    if picker.selected < picker.list_scroll {
+        picker.list_scroll = picker.selected;
+    } else if picker.selected >= picker.list_scroll + visible_sessions {
+        picker.list_scroll = picker.selected + 1 - visible_sessions;
+    }
+
+    let now = crate::session::unix_now_secs();
+    let items = picker
+        .filtered
+        .iter()
+        .enumerate()
+        .skip(picker.list_scroll)
+        .take(visible_sessions)
+        .map(|(index, meta)| {
+            let selected = index == picker.selected;
+            let style = if selected {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            let title = crate::session::truncate_chars(
+                &meta.title,
+                panes[0].width.saturating_sub(4) as usize,
+            );
+            let detail = format!(
+                "{} · {} msgs · {} tokens{}",
+                crate::session::format_relative_age(meta.updated_at, now),
+                meta.message_count,
+                meta.total_tokens,
+                if meta.archived { " · archived" } else { "" }
+            );
+            ListItem::new(vec![
+                Line::from(Span::styled(title, style.add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(detail, style)),
+            ])
+            .style(style)
+        })
+        .collect::<Vec<_>>();
+    let list_title = format!(
+        " Sessions ({}/{}) · {} ",
+        picker.filtered.len(),
+        picker.all_sessions.len(),
+        picker.sort_mode.label()
+    );
+    frame.render_widget(
+        List::new(items).block(
+            Block::default()
+                .title(list_title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        panes[0],
+    );
+
+    let mut preview_lines = Vec::new();
+    if let Some(meta) = picker.selected_meta() {
+        preview_lines.push(Line::from(Span::styled(
+            meta.title.clone(),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        preview_lines.push(Line::from(format!(
+            "ID: {}  Model: {}",
+            crate::session::truncate_id(&meta.id),
+            meta.model
+        )));
+        preview_lines.push(Line::from(format!(
+            "Workspace: {}  Updated: {}",
+            crate::session::workspace_label(&meta.workspace),
+            crate::session::format_relative_age(meta.updated_at, now)
+        )));
+        preview_lines.push(Line::raw(""));
+        if let Some(saved) = &picker.current_preview {
+            if !saved.transcript.is_empty() {
+                for item in &saved.transcript {
+                    match item {
+                        TranscriptItem::User(text) => {
+                            preview_lines.extend(render_markdown_lines(&format!("› {text}")));
+                        }
+                        TranscriptItem::Assistant { content, .. } => {
+                            preview_lines.extend(render_markdown_lines(content));
+                        }
+                        TranscriptItem::Tool { name, output, .. } => {
+                            preview_lines.push(Line::from(Span::styled(
+                                format!("⚙ {name}"),
+                                Style::default().fg(Color::Magenta),
+                            )));
+                            preview_lines.extend(render_markdown_lines(output));
+                        }
+                        TranscriptItem::System(text) => {
+                            preview_lines.push(Line::from(Span::styled(
+                                text.clone(),
+                                Style::default().fg(Color::Yellow),
+                            )));
+                        }
+                    }
+                }
+            } else {
+                for message in &saved.messages {
+                    preview_lines.push(Line::from(Span::styled(
+                        format!("{}:", message.role),
+                        Style::default()
+                            .fg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    preview_lines.extend(render_markdown_lines(&message.content));
+                }
+            }
+        } else if let Some(error) = &picker.preview_error {
+            preview_lines.push(Line::from(Span::styled(
+                format!("Preview unavailable: {error}"),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    } else if let Some(error) = &picker.load_error {
+        preview_lines.push(Line::from(Span::styled(
+            format!("Unable to load sessions: {error}"),
+            Style::default().fg(Color::Red),
+        )));
+    } else {
+        preview_lines.push(Line::raw("No sessions found."));
+    }
+
+    let preview_inner_width = panes[1].width.saturating_sub(2).max(1);
+    let preview_inner_height = panes[1].height.saturating_sub(2);
+    let preview = Paragraph::new(preview_lines)
+        .block(
+            Block::default()
+                .title(" Preview ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+        .wrap(Wrap { trim: false });
+    picker.preview_max_scroll = preview
+        .line_count(preview_inner_width)
+        .saturating_sub(preview_inner_height as usize)
+        .min(u16::MAX as usize) as u16;
+    picker.preview_scroll = picker.preview_scroll.min(picker.preview_max_scroll);
+    frame.render_widget(preview.scroll((picker.preview_scroll, 0)), panes[1]);
+
+    let controls = if picker.search_mode {
+        format!("Search: {}_", picker.search_input)
+    } else if picker.rename_mode {
+        format!("Rename: {}_", picker.rename_input)
+    } else if let Some(target) = &picker.confirm_resume {
+        format!(
+            "Resume '{}' and replace current session? Enter/y confirm, Esc cancel",
+            target.title
+        )
+    } else if let Some(target) = &picker.confirm_delete {
+        format!("Delete {}? y/n", crate::session::truncate_id(target))
+    } else {
+        picker.status.as_deref().unwrap_or(
+            "j/k select · Enter resume · / search · r rename · e archive · d delete · s sort · a workspace · x archived · Esc back",
+        ).to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(controls).block(Block::default().title(" Controls ").borders(Borders::ALL)),
+        rows[1],
+    );
+}
+
+fn wrap_composer_input(
+    input: &str,
+    cursor: usize,
+    width: u16,
+) -> (Vec<Line<'static>>, (usize, usize)) {
+    let width = usize::from(width.max(1));
+    let cursor = cursor.min(input.len());
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut row = 0usize;
+    let mut column = 0usize;
+    let mut cursor_position = None;
+
+    for (byte_index, character) in input.char_indices() {
+        if character == '\n' {
+            if byte_index == cursor {
+                cursor_position = Some((row, column));
+            }
+            lines.push(Line::raw(std::mem::take(&mut line)));
+            row += 1;
+            column = 0;
+            continue;
+        }
+
+        let char_width = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        if char_width > 0 && column + char_width > width {
+            lines.push(Line::raw(std::mem::take(&mut line)));
+            row += 1;
+            column = 0;
+        }
+        if byte_index == cursor {
+            cursor_position = Some((row, column));
+        }
+        line.push(character);
+        column += char_width;
+    }
+
+    if cursor == input.len() {
+        cursor_position = Some((
+            row,
+            if column == width {
+                column.saturating_sub(1)
+            } else {
+                column
+            },
+        ));
+    }
+    lines.push(Line::raw(line));
+    (lines, cursor_position.unwrap_or((row, column)))
+}
+
 fn render_composer(frame: &mut Frame, app: &mut App, area: Rect) {
     app.composer_rect = area;
     let title = if app.streaming {
-        " Composer (streaming...) "
-    } else {
-        " Composer (Enter send, /help commands) "
-    };
-    let para = Paragraph::new(app.input.as_str())
-        .block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(if app.streaming {
-                    Color::Yellow
-                } else {
-                    Color::Cyan
-                })),
+        let elapsed = app
+            .streaming_started_at
+            .map(|started| started.elapsed())
+            .unwrap_or_default();
+        format!(
+            " Composer (Working · {}) ",
+            crate::client::format_elapsed(elapsed)
         )
-        .wrap(Wrap { trim: false });
-    frame.render_widget(para, area);
+    } else {
+        " Composer (Enter send, /help commands) ".to_string()
+    };
+    let inner_width = area.width.saturating_sub(2).max(1);
+    let inner_height = area.height.saturating_sub(2).max(1);
+    let (lines, (cursor_row, cursor_column)) =
+        wrap_composer_input(&app.input, app.cursor, inner_width);
+    let max_scroll = lines.len().saturating_sub(inner_height as usize);
+    let max_scroll = max_scroll.min(u16::MAX as usize) as u16;
+    if app.composer_follow_cursor {
+        let cursor_row = cursor_row.min(u16::MAX as usize) as u16;
+        if cursor_row < app.composer_scroll {
+            app.composer_scroll = cursor_row;
+        } else if cursor_row >= app.composer_scroll.saturating_add(inner_height) {
+            app.composer_scroll = cursor_row
+                .saturating_add(1)
+                .saturating_sub(inner_height)
+                .min(max_scroll);
+        }
+    } else {
+        app.composer_scroll = app.composer_scroll.min(max_scroll);
+    }
+    let para = Paragraph::new(lines).block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(if app.streaming {
+                Color::Yellow
+            } else {
+                Color::Cyan
+            })),
+    );
+    frame.render_widget(para.scroll((app.composer_scroll, 0)), area);
 
-    let prefix_width = unicode_width::UnicodeWidthStr::width(&app.input[..app.cursor]) as u16;
-    let cx = (area.x + 1 + prefix_width).min(area.x + area.width.saturating_sub(2));
-    let cy = area.y + 1;
+    let cx = (area.x + 1 + cursor_column.min(u16::MAX as usize) as u16)
+        .min(area.x + area.width.saturating_sub(2));
+    let cy = (area.y + 1)
+        .saturating_add((cursor_row as u16).saturating_sub(app.composer_scroll))
+        .min(area.y + area.height.saturating_sub(2));
     frame.set_cursor_position((cx, cy));
 }
 
@@ -1069,6 +1396,8 @@ fn render_channel_form(frame: &mut Frame, form: &crate::app::ChannelForm, area: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
 
     fn line_text(line: &Line<'_>) -> String {
         line.spans
@@ -1118,5 +1447,116 @@ mod tests {
         assert!(line_text(&lines[3]).contains("•"));
         assert!(line_text(&lines[4]).contains("│"));
         assert!(line_text(&lines[5]).contains("let x = 1;"));
+    }
+
+    #[test]
+    fn composer_wrap_matches_cjk_cell_width_and_cursor() {
+        let (lines, cursor) = wrap_composer_input("你好abc世界", 9, 6);
+        assert_eq!(
+            lines.iter().map(line_text).collect::<Vec<_>>(),
+            ["你好ab", "c世界"]
+        );
+        assert_eq!(cursor, (1, 1));
+    }
+
+    #[test]
+    fn reasoning_markdown_removes_delimiters() {
+        let lines = render_markdown_lines("Thought **bold**");
+        let text = lines.iter().map(line_text).collect::<Vec<_>>().concat();
+        assert_eq!(text, "  Thought bold");
+        assert!(lines.iter().flat_map(|line| &line.spans).any(|span| {
+            span.content == "bold" && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+    }
+
+    #[test]
+    fn transcript_scrollbar_maps_clicks_to_scroll_position() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript = (0..20)
+            .map(|index| TranscriptItem::System(format!("entry {index}")))
+            .collect();
+        let area = Rect::new(0, 0, 60, 8);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+
+        assert!(app.transcript_max_scroll > 0);
+        assert!(app.transcript_scrollbar_rect.height > 0);
+        let track = app.transcript_scrollbar_rect;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(track.x, track.y)].symbol(), "│");
+        assert_eq!(buffer[(track.x, track.bottom() - 1)].symbol(), "┃");
+
+        app.scroll_offset = 0;
+        app.auto_scroll = false;
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(track.x, track.y)].symbol(), "┃");
+        assert_eq!(buffer[(track.x, track.bottom() - 1)].symbol(), "│");
+        assert!(
+            app.transcript_scrollbar_rect
+                .intersection(app.transcript_bottom_button_rect)
+                .is_empty()
+        );
+        let track_top = app.transcript_scrollbar_rect.y;
+        let track_bottom = app.transcript_scrollbar_rect.bottom() - 1;
+        app.begin_transcript_scrollbar_drag(track_top);
+        app.drag_transcript_scrollbar_to(track_bottom);
+        assert_eq!(app.scroll_offset, app.transcript_max_scroll);
+        app.end_transcript_scrollbar_drag();
+        app.begin_transcript_scrollbar_drag(track_bottom);
+        app.drag_transcript_scrollbar_to(track_top);
+        assert_eq!(app.scroll_offset, 0);
+        app.end_transcript_scrollbar_drag();
+    }
+
+    #[test]
+    fn tool_output_click_toggles_expansion_and_collapse() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript.clear();
+        app.transcript.push(TranscriptItem::Tool {
+            run_id: "run-test".into(),
+            agent_id: String::new(),
+            name: "test".into(),
+            args: String::new(),
+            output: "one\ntwo\nthree\nfour".into(),
+            ok: true,
+            finished: true,
+        });
+
+        let area = Rect::new(0, 0, 60, 12);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+        let (item_idx, collapsed_rect) = app.tool_output_hit_rects[0];
+        assert_eq!(collapsed_rect.height, 3);
+
+        let click = ratatui::layout::Position::new(
+            collapsed_rect.x,
+            collapsed_rect.y + collapsed_rect.height - 1,
+        );
+        assert!(app.toggle_tool_output_at(click));
+        assert!(app.expanded_tool_outputs.contains(&item_idx));
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+        let (_, expanded_rect) = app.tool_output_hit_rects[0];
+        assert_eq!(expanded_rect.height, 5);
+
+        assert!(app.toggle_tool_output_at(ratatui::layout::Position::new(
+            expanded_rect.x,
+            expanded_rect.y,
+        )));
+        assert!(!app.expanded_tool_outputs.contains(&item_idx));
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+        assert_eq!(app.tool_output_hit_rects[0].1.height, 3);
+        assert!(!app.toggle_tool_output_at(ratatui::layout::Position::new(59, 11)));
     }
 }

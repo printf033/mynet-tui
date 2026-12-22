@@ -65,7 +65,7 @@ pub fn find_config_path() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let candidates = ["config/config.lua", "../../config/config.lua", "config.lua"];
+    let candidates = ["config.lua", "../config.lua", "../../config.lua"];
     for c in candidates {
         let p = Path::new(c);
         if p.exists() {

@@ -1,15 +1,18 @@
 mod app;
 mod client;
 mod lua_config;
+mod session;
 mod subs;
 mod ui;
 
 use app::{App, TranscriptItem, ViewMode};
 use clap::Parser;
-use client::{ChatMessage, ClientEvent, MynetClient};
+use client::{
+    ClientEvent, MynetClient, RunIdRegistry, filter_owned_run_events, register_descendant_run_ids,
+};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -18,7 +21,10 @@ use crossterm::terminal::{
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use session::{AutoResumeDecision, PersistenceActor, SessionStore, truncate_id};
+use std::collections::VecDeque;
 use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -43,6 +49,13 @@ struct Cli {
 
     #[arg(long, env = "MYNET_CLASH_SECRET", default_value = "")]
     clash_secret: String,
+
+    #[arg(short = 'c', long = "continue")]
+    continue_latest: bool,
+
+    /// Always start a fresh session (overrides --continue)
+    #[arg(long = "fresh")]
+    fresh: bool,
 }
 
 #[tokio::main]
@@ -57,7 +70,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -67,20 +85,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     )?;
     terminal.show_cursor()?;
 
-    res
+    match res {
+        Ok(failures) => {
+            for f in failures {
+                eprintln!("mynet-tui persistence error: {f}");
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     client: MynetClient,
     cli: Cli,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut app = App::new(String::new(), cli.openai_url, cli.clash_url);
+    let store = SessionStore::default_location();
+    let actor = PersistenceActor::spawn(store.clone());
+
+    // Apply startup auto-continue policy ("no surprise resume").
+    match store.decide_auto_resume(cli.continue_latest, cli.fresh, &app.workspace) {
+        AutoResumeDecision::Disabled | AutoResumeDecision::ForcedFresh => {}
+        AutoResumeDecision::Resume {
+            session,
+            skipped_unreadable,
+        } => {
+            let note = if skipped_unreadable > 0 {
+                Some(format!("skipped {skipped_unreadable} unreadable"))
+            } else {
+                Some("auto-continued".to_string())
+            };
+            app.apply_loaded_session(*session, note.as_deref());
+        }
+        AutoResumeDecision::NoSession => {
+            app.transcript.push(TranscriptItem::System(
+                "No previous session for this workspace — starting fresh.".into(),
+            ));
+        }
+        AutoResumeDecision::Unreadable {
+            id,
+            reason,
+            skipped_unreadable,
+        } => {
+            app.transcript.push(TranscriptItem::System(format!(
+                "Auto-continue skipped {skipped_unreadable} unreadable session(s); newest {} failed: {reason} — starting fresh.",
+                truncate_id(&id)
+            )));
+        }
+    }
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<ClientEvent>();
+    let run_ids: RunIdRegistry = Arc::new(Mutex::new(VecDeque::new()));
 
     {
         let bg_client = client.clone();
@@ -97,8 +159,14 @@ async fn run_loop(
     {
         let bg_client = client.clone();
         let bg_tx = ev_tx.clone();
+        let bg_run_ids = Arc::clone(&run_ids);
         tokio::spawn(async move {
-            let mut since_seq = 0u64;
+            // Establish a baseline for this TUI session. The Core keeps a bounded
+            // telemetry buffer, so starting at zero would replay tool calls from
+            // previous TUI processes into the new transcript. Keep retrying the
+            // baseline if Core is temporarily unavailable instead of falling
+            // back to zero and replaying the old buffer later.
+            let mut since_seq: Option<u64> = None;
             let mut tick = tokio::time::interval(Duration::from_millis(500));
             loop {
                 tick.tick().await;
@@ -108,21 +176,35 @@ async fn run_loop(
                 if let Ok(snap) = bg_client.fetch_network_snapshot().await {
                     let _ = bg_tx.send(ClientEvent::NetworkUpdated(snap));
                 }
-                if let Ok((latest, events)) = bg_client.fetch_agent_events(since_seq).await
-                    && !events.is_empty()
-                {
-                    since_seq = latest;
-                    let _ = bg_tx.send(ClientEvent::KernelEvents(latest, events));
+                if let Ok(sessions) = bg_client.fetch_agent_sessions().await {
+                    register_descendant_run_ids(&bg_run_ids, &sessions);
+                }
+                let cursor = since_seq.unwrap_or(0);
+                if let Ok((latest, events)) = bg_client.fetch_agent_events(cursor).await {
+                    let events = filter_owned_run_events(events, &bg_run_ids);
+                    if since_seq.is_none() {
+                        since_seq = Some(latest);
+                    } else {
+                        since_seq = Some(latest.max(cursor));
+                    }
+                    if !events.is_empty() {
+                        let _ = bg_tx.send(ClientEvent::KernelEvents(latest, events));
+                    }
                 }
             }
         });
     }
 
     let mut term_events = EventStream::new();
-    let mut spinner_tick = tokio::time::interval(Duration::from_millis(120));
+    let mut spinner_tick = tokio::time::interval(Duration::from_millis(200));
+    let mut next_redraw = tokio::time::Instant::now();
 
     loop {
-        terminal.draw(|f| ui::render(f, &mut app))?;
+        let now = tokio::time::Instant::now();
+        if now >= next_redraw {
+            terminal.draw(|f| ui::render(f, &mut app))?;
+            next_redraw = now + Duration::from_millis(100);
+        }
         if app.should_quit {
             break;
         }
@@ -135,6 +217,15 @@ async fn run_loop(
             }
             Some(ce) = ev_rx.recv() => {
                 app.handle_client_event(ce);
+                for _ in 0..255 {
+                    let Ok(next) = ev_rx.try_recv() else {
+                        break;
+                    };
+                    app.handle_client_event(next);
+                }
+                if let Some(snap) = app.take_persist_snapshot() {
+                    actor.save_async(snap);
+                }
             }
             Some(Ok(te)) = term_events.next() => {
                 if let Event::Mouse(mouse) = te {
@@ -144,18 +235,54 @@ async fn run_loop(
                             if app.transcript_bottom_button_rect.contains(pos) => {
                             app.jump_to_transcript_bottom();
                         }
+                        MouseEventKind::Down(MouseButton::Left)
+                            if app.view_mode == ViewMode::Chat
+                                && app.transcript_scrollbar_rect.contains(pos) =>
+                        {
+                            app.begin_transcript_scrollbar_drag(mouse.row);
+                        }
+                        MouseEventKind::Drag(MouseButton::Left)
+                            if app.view_mode == ViewMode::Chat =>
+                        {
+                            app.drag_transcript_scrollbar_to(mouse.row);
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            app.end_transcript_scrollbar_drag();
+                        }
+                        MouseEventKind::Down(MouseButton::Left) if app.view_mode == ViewMode::Chat => {
+                            app.toggle_tool_output_at(pos);
+                        }
                         MouseEventKind::ScrollUp => {
-                            if app.composer_rect.contains(pos) {
-                                app.history_prev();
-                            } else if app.transcript_rect.contains(pos) {
-                                app.scroll_transcript_up(3);
+                            if app.view_mode == ViewMode::Chat {
+                                if app.composer_rect.contains(pos) {
+                                    app.scroll_composer(-3, app.composer_scroll);
+                                } else {
+                                    // The transcript is the default wheel target in Chat. This
+                                    // also handles the first wheel event after restoring a
+                                    // session, before a fresh draw has updated the hit rectangle.
+                                    app.scroll_transcript_up(3);
+                                }
+                            } else if app.view_mode == ViewMode::Sessions {
+                                app.session_picker.preview_scroll =
+                                    app.session_picker.preview_scroll.saturating_sub(3);
                             }
                         }
                         MouseEventKind::ScrollDown => {
-                            if app.composer_rect.contains(pos) {
-                                app.history_next();
-                            } else if app.transcript_rect.contains(pos) {
-                                app.scroll_transcript_down(3);
+                            if app.view_mode == ViewMode::Chat {
+                                if app.composer_rect.contains(pos) {
+                                    app.scroll_composer(3, u16::MAX);
+                                } else {
+                                    // The transcript is the default wheel target in Chat. This
+                                    // also handles the first wheel event after restoring a
+                                    // session, before a fresh draw has updated the hit rectangle.
+                                    app.scroll_transcript_down(3);
+                                }
+                            } else if app.view_mode == ViewMode::Sessions {
+                                app.session_picker.preview_scroll = app
+                                    .session_picker
+                                    .preview_scroll
+                                    .saturating_add(3)
+                                    .min(app.session_picker.preview_max_scroll);
                             }
                         }
                         _ => {}
@@ -171,23 +298,86 @@ async fn run_loop(
                             execute!(terminal.backend_mut(), EnableMouseCapture)?;
                         }
                     } else {
-                        handle_key(&mut app, key, &client, &ev_tx);
+                        handle_key(&mut app, key, &client, &ev_tx, &actor, &run_ids).await;
+                        if let Some(snap) = app.take_persist_snapshot() {
+                            actor.save_async(snap);
+                        }
                     }
+                } else if let Event::Paste(text) = te
+                    && app.view_mode == ViewMode::Chat
+                {
+                    app.insert_text(&text);
                 }
+                next_redraw = tokio::time::Instant::now();
             }
         }
     }
-    Ok(())
+    if let Some(snap) = app.take_persist_snapshot() {
+        actor.save_async(snap);
+    }
+    let report = actor.shutdown().await;
+    Ok(report.failures)
 }
 
-fn handle_key(
+fn open_sessions_view(app: &mut App, store: &SessionStore) {
+    let current_id = app.session_meta.id.clone();
+    app.session_picker.search_mode = false;
+    app.session_picker.rename_mode = false;
+    app.session_picker.confirm_delete = None;
+    app.session_picker.confirm_resume = None;
+    app.session_picker.status = None;
+    app.session_picker
+        .refresh_from_store(store, &app.workspace, Some(&current_id));
+    app.view_mode = ViewMode::Sessions;
+}
+
+async fn flush_current_session(app: &mut App, actor: &PersistenceActor) {
+    if let Some(snap) = app.take_persist_snapshot() {
+        actor.save_async(snap);
+    }
+    let report = actor.flush().await;
+    if !report.failures.is_empty() {
+        app.transcript.push(TranscriptItem::System(format!(
+            "Persistence warning: {}",
+            report.failures.join("; ")
+        )));
+    }
+}
+
+async fn load_session_by_id(app: &mut App, actor: &PersistenceActor, id: &str) {
+    if app.streaming {
+        app.transcript.push(TranscriptItem::System(
+            "Cannot switch sessions while streaming. Wait for the current reply to finish.".into(),
+        ));
+        return;
+    }
+    flush_current_session(app, actor).await;
+    match actor.store().load_session(id) {
+        Ok(saved) => {
+            app.apply_loaded_session(saved, None);
+            app.view_mode = ViewMode::Chat;
+        }
+        Err(err) => {
+            let msg = format!("Failed to load session {}: {err}", truncate_id(id));
+            if app.view_mode == ViewMode::Sessions {
+                app.session_picker.status = Some(msg);
+            } else {
+                app.transcript.push(TranscriptItem::System(msg));
+            }
+        }
+    }
+}
+
+async fn handle_key(
     app: &mut App,
     key: crossterm::event::KeyEvent,
     client: &MynetClient,
     ev_tx: &mpsc::UnboundedSender<ClientEvent>,
+    actor: &PersistenceActor,
+    run_ids: &RunIdRegistry,
 ) {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        app.should_quit = true;
+    if app.view_mode == ViewMode::Sessions {
+        handle_sessions_key(app, key, actor).await;
         return;
     }
 
@@ -611,13 +801,13 @@ fn handle_key(
                     }
                 }
             }
-            KeyCode::Char('u') => {
+            KeyCode::Char('p') => {
                 app.net_notice = Some("Pulling subscriptions...".to_string());
                 let c = client.clone();
                 let tx = ev_tx.clone();
                 tokio::spawn(async move {
                     let msg = c.pull_subscription_to_local("").await;
-                    let _ = tx.send(ClientEvent::PullNetResult(msg));
+                    let _ = tx.send(ClientEvent::PullNetFinished(msg));
                 });
             }
             _ => {}
@@ -640,9 +830,6 @@ fn handle_key(
             app.cursor = app.input.len();
             app.cmd_selected = 0;
         }
-        KeyCode::F(6) => {
-            app.show_raw_response = !app.show_raw_response;
-        }
         KeyCode::Enter => {
             if popup_open {
                 let idx = app.cmd_selected.min(matches.len() - 1);
@@ -657,7 +844,7 @@ fn handle_key(
                     app.input.clear();
                     app.cursor = 0;
                     app.cmd_selected = 0;
-                    handle_slash(app, cmd.name, client, ev_tx);
+                    handle_slash(app, cmd.name, client, ev_tx, actor).await;
                     return;
                 }
             }
@@ -669,23 +856,21 @@ fn handle_key(
                 return;
             }
             if text.starts_with('/') {
-                handle_slash(app, &text, client, ev_tx);
+                handle_slash(app, &text, client, ev_tx, actor).await;
                 return;
             }
-            app.transcript.push(TranscriptItem::User(text.clone()));
-            app.messages.push(ChatMessage {
-                role: "user".into(),
-                content: text,
-            });
-            app.streaming = true;
-            app.auto_scroll = true;
+            app.record_user_message(text);
+            if let Some(snap) = app.take_persist_snapshot() {
+                actor.save_async(snap);
+            }
 
             let c = client.clone();
             let model = app.model.clone();
             let msgs = app.messages.clone();
             let tx = ev_tx.clone();
+            let run_ids = Arc::clone(run_ids);
             tokio::spawn(async move {
-                c.stream_chat(model, msgs, tx).await;
+                c.stream_chat(model, msgs, tx, run_ids).await;
             });
         }
         KeyCode::Backspace => app.backspace(),
@@ -725,48 +910,315 @@ fn handle_key(
     }
 }
 
-fn handle_slash(
+async fn handle_sessions_key(
+    app: &mut App,
+    key: crossterm::event::KeyEvent,
+    actor: &PersistenceActor,
+) {
+    let store = actor.store().clone();
+    let workspace = app.workspace.clone();
+
+    if app.session_picker.search_mode {
+        match key.code {
+            KeyCode::Enter => {
+                app.session_picker.search_mode = false;
+                app.session_picker.status = if app.session_picker.search_input.is_empty() {
+                    None
+                } else {
+                    Some(format!("Filter: '{}'", app.session_picker.search_input))
+                };
+            }
+            KeyCode::Esc => {
+                app.session_picker.search_mode = false;
+                app.session_picker.search_input.clear();
+                app.session_picker.apply_filter(&workspace, None);
+                app.session_picker.refresh_preview(&store);
+                app.session_picker.status = Some("Search cleared".into());
+            }
+            KeyCode::Backspace => {
+                app.session_picker.search_input.pop();
+                app.session_picker.apply_filter(&workspace, None);
+                app.session_picker.refresh_preview(&store);
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                app.session_picker.search_input.push(c);
+                app.session_picker.apply_filter(&workspace, None);
+                app.session_picker.refresh_preview(&store);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if app.session_picker.rename_mode {
+        match key.code {
+            KeyCode::Esc => {
+                app.session_picker.rename_mode = false;
+                app.session_picker.rename_input.clear();
+                app.session_picker.status = Some("Rename cancelled".into());
+            }
+            KeyCode::Backspace => {
+                app.session_picker.rename_input.pop();
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                app.session_picker.rename_input.push(c);
+            }
+            KeyCode::Enter => {
+                let new_title = app.session_picker.rename_input.trim().to_string();
+                app.session_picker.rename_mode = false;
+                app.session_picker.rename_input.clear();
+                let Some(id) = app.session_picker.selected_meta().map(|m| m.id.clone()) else {
+                    return;
+                };
+                if id == app.session_meta.id {
+                    flush_current_session(app, actor).await;
+                }
+                match store.rename_session(&id, &new_title) {
+                    Ok(updated) => {
+                        if id == app.session_meta.id {
+                            app.session_meta.title = updated.title.clone();
+                            app.session_meta.title_is_custom = true;
+                        }
+                        app.session_picker
+                            .refresh_from_store(&store, &workspace, Some(&id));
+                        app.session_picker.status = Some(format!(
+                            "Renamed {} -> \"{}\"",
+                            truncate_id(&id),
+                            updated.title
+                        ));
+                    }
+                    Err(err) => {
+                        app.session_picker.status = Some(format!("Rename failed: {err}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(target_id) = app.session_picker.confirm_delete.clone() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.session_picker.confirm_delete = None;
+                let still_selected = app
+                    .session_picker
+                    .selected_meta()
+                    .is_some_and(|m| m.id == target_id);
+                if !still_selected {
+                    app.session_picker.status = Some("Delete cancelled".into());
+                    return;
+                }
+                if target_id == app.session_meta.id {
+                    app.session_picker.status =
+                        Some("Cannot delete the currently active session".into());
+                    return;
+                }
+                actor.cancel_pending(&target_id);
+                match store.delete_session(&target_id) {
+                    Ok(()) => {
+                        app.session_picker.preview_cache.remove(&target_id);
+                        app.session_picker
+                            .refresh_from_store(&store, &workspace, None);
+                        app.session_picker.status =
+                            Some(format!("Deleted session {}", truncate_id(&target_id)));
+                    }
+                    Err(err) => {
+                        app.session_picker.status = Some(format!("Delete failed: {err}"));
+                    }
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                app.session_picker.confirm_delete = None;
+                app.session_picker.status = Some("Delete cancelled".into());
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(target) = app.session_picker.confirm_resume.clone() {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.session_picker.confirm_resume = None;
+                load_session_by_id(app, actor, &target.id).await;
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                app.session_picker.confirm_resume = None;
+                app.session_picker.status = Some("Resume cancelled".into());
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.view_mode = ViewMode::Chat;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if !app.session_picker.filtered.is_empty() {
+                app.session_picker.selected = app.session_picker.selected.saturating_sub(1);
+                app.session_picker.refresh_preview(&store);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if !app.session_picker.filtered.is_empty() {
+                let last = app.session_picker.filtered.len() - 1;
+                app.session_picker.selected = (app.session_picker.selected + 1).min(last);
+                app.session_picker.refresh_preview(&store);
+            }
+        }
+        KeyCode::PageUp => {
+            app.session_picker.preview_scroll = app.session_picker.preview_scroll.saturating_sub(5);
+        }
+        KeyCode::PageDown => {
+            app.session_picker.preview_scroll = app
+                .session_picker
+                .preview_scroll
+                .saturating_add(5)
+                .min(app.session_picker.preview_max_scroll);
+        }
+        KeyCode::Enter => {
+            let Some(meta) = app.session_picker.selected_meta().cloned() else {
+                app.session_picker.status = Some("No session selected".into());
+                return;
+            };
+            if meta.id == app.session_meta.id {
+                app.view_mode = ViewMode::Chat;
+                return;
+            }
+            if app.session_has_content {
+                app.session_picker.confirm_resume = Some(meta);
+            } else {
+                load_session_by_id(app, actor, &meta.id).await;
+            }
+        }
+        KeyCode::Char('/') => {
+            app.session_picker.search_mode = true;
+            app.session_picker.search_input.clear();
+            app.session_picker.status = Some("Search title, id, model, or workspace".into());
+        }
+        KeyCode::Char('s') | KeyCode::Char('S') => {
+            app.session_picker.sort_mode = app.session_picker.sort_mode.next();
+            app.session_picker.apply_filter(&workspace, None);
+            app.session_picker.refresh_preview(&store);
+            app.session_picker.status =
+                Some(format!("Sort: {}", app.session_picker.sort_mode.label()));
+        }
+        KeyCode::Char('a') | KeyCode::Char('A') => {
+            app.session_picker.show_all_workspaces = !app.session_picker.show_all_workspaces;
+            app.session_picker.apply_filter(&workspace, None);
+            app.session_picker.refresh_preview(&store);
+            app.session_picker.status = Some(if app.session_picker.show_all_workspaces {
+                "Showing sessions from all workspaces".into()
+            } else {
+                "Showing sessions for current workspace".into()
+            });
+        }
+        KeyCode::Char('r') | KeyCode::Char('R') => {
+            if let Some(title) = app.session_picker.selected_meta().map(|m| m.title.clone()) {
+                app.session_picker.rename_mode = true;
+                app.session_picker.rename_input = title;
+                app.session_picker.status = None;
+            }
+        }
+        KeyCode::Char('e') | KeyCode::Char('E') => {
+            let Some(meta) = app.session_picker.selected_meta().cloned() else {
+                return;
+            };
+            if meta.id == app.session_meta.id {
+                flush_current_session(app, actor).await;
+            }
+            let next_archived = !meta.archived;
+            match store.set_archived(&meta.id, next_archived) {
+                Ok(_) => {
+                    if meta.id == app.session_meta.id {
+                        app.session_meta.archived = next_archived;
+                    }
+                    app.session_picker
+                        .refresh_from_store(&store, &workspace, Some(&meta.id));
+                    app.session_picker.status = Some(if next_archived {
+                        format!("Archived {}", truncate_id(&meta.id))
+                    } else {
+                        format!("Restored {}", truncate_id(&meta.id))
+                    });
+                }
+                Err(err) => {
+                    app.session_picker.status = Some(format!("Archive failed: {err}"));
+                }
+            }
+        }
+        KeyCode::Char('x') | KeyCode::Char('X') => {
+            app.session_picker.show_archived = !app.session_picker.show_archived;
+            app.session_picker.apply_filter(&workspace, None);
+            app.session_picker.refresh_preview(&store);
+            app.session_picker.status = Some(if app.session_picker.show_archived {
+                "Showing archived sessions".into()
+            } else {
+                "Hiding archived sessions".into()
+            });
+        }
+        KeyCode::Char('d') | KeyCode::Char('D') => {
+            let Some(meta) = app.session_picker.selected_meta().cloned() else {
+                return;
+            };
+            if meta.id == app.session_meta.id {
+                app.session_picker.status =
+                    Some("Cannot delete the currently active session".into());
+                return;
+            }
+            app.session_picker.confirm_delete = Some(meta.id);
+            app.session_picker.status = Some("Delete selected session? (y/n)".into());
+        }
+        _ => {}
+    }
+}
+
+async fn handle_slash(
     app: &mut App,
     cmd: &str,
     client: &MynetClient,
     ev_tx: &mpsc::UnboundedSender<ClientEvent>,
+    actor: &PersistenceActor,
 ) {
     let mut parts = cmd.splitn(2, ' ');
     let head = parts.next().unwrap_or("");
-    let arg = parts.next().unwrap_or("").trim();
+    let _arg = parts.next().unwrap_or("").trim();
 
     match head {
         "/quit" | "/exit" => {
             app.should_quit = true;
         }
-        "/clear" => {
-            app.transcript.clear();
-            app.messages.clear();
-            app.transcript
-                .push(TranscriptItem::System("Transcript cleared.".into()));
-        }
-        "/model" => {
-            if arg.is_empty() {
-                app.transcript.push(TranscriptItem::System(format!(
-                    "Current model: {}",
-                    app.model
-                )));
-            } else {
-                app.model = arg.to_string();
-                app.context_window_tokens = None;
-                app.transcript.push(TranscriptItem::System(format!(
-                    "Switched model to: {}",
-                    app.model
-                )));
-                let bg_client = client.clone();
-                let bg_tx = ev_tx.clone();
-                let model = app.model.clone();
-                tokio::spawn(async move {
-                    if let Ok(limit) = bg_client.fetch_model_context_window(&model).await {
-                        let _ = bg_tx.send(ClientEvent::ContextWindowUpdated(limit));
-                    }
-                });
+        "/new" => {
+            if app.streaming {
+                app.transcript.push(TranscriptItem::System(
+                    "Cannot start a new session while streaming.".into(),
+                ));
+                return;
             }
+            let had_content = app.session_has_content;
+            let prev_id = app.session_meta.id.clone();
+            flush_current_session(app, actor).await;
+            let notice = if had_content {
+                format!(
+                    "Saved session {} and started a new conversation.",
+                    truncate_id(&prev_id)
+                )
+            } else {
+                "Started a new conversation.".to_string()
+            };
+            app.reset_to_new_session(&notice);
+        }
+        "/sessions" => {
+            if app.streaming {
+                app.transcript.push(TranscriptItem::System(
+                    "Cannot browse sessions while streaming.".into(),
+                ));
+                return;
+            }
+            flush_current_session(app, actor).await;
+            open_sessions_view(app, actor.store());
         }
         "/agents" => {
             if app.agents.is_empty() {
@@ -807,9 +1259,6 @@ fn handle_slash(
                 _ => ViewMode::Channels,
             };
         }
-        "/raw" => {
-            app.show_raw_response = !app.show_raw_response;
-        }
         "/reload" => {
             app.transcript.push(TranscriptItem::System(
                 "Sending reload request to mynet kernel...".into(),
@@ -824,21 +1273,9 @@ fn handle_slash(
                 let _ = tx.send(ClientEvent::PullNetResult(msg));
             });
         }
-        "/pull_net" => {
-            app.transcript.push(TranscriptItem::System(
-                "Pulling subscription(s) into ./local/ ...".into(),
-            ));
-            let c = client.clone();
-            let tx = ev_tx.clone();
-            let url_arg = arg.to_string();
-            tokio::spawn(async move {
-                let msg = c.pull_subscription_to_local(&url_arg).await;
-                let _ = tx.send(ClientEvent::PullNetResult(msg));
-            });
-        }
         "/help" => {
             app.transcript.push(TranscriptItem::System(
-                "Commands: /help, /agents, /net, /config, /reload, /pull_net [url], /model <name>, /clear, /quit".into(),
+                "Commands: /help, /sessions, /new, /agents, /net, /config, /channels, /reload, /quit".into()
             ));
         }
         _ => {
