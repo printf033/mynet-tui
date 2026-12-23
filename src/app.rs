@@ -214,6 +214,10 @@ pub enum TranscriptItem {
     Assistant {
         reasoning: String,
         content: String,
+        #[serde(default)]
+        reasoning_complete: bool,
+        #[serde(default)]
+        reasoning_duration_secs: Option<f32>,
     },
     Tool {
         #[serde(default)]
@@ -728,6 +732,17 @@ impl App {
         self.session_meta = saved.meta;
         self.messages = saved.messages;
         self.transcript = saved.transcript;
+        for item in &mut self.transcript {
+            if let TranscriptItem::Assistant {
+                reasoning,
+                reasoning_complete,
+                ..
+            } = item
+                && !reasoning.is_empty()
+            {
+                *reasoning_complete = true;
+            }
+        }
         self.total_usage = saved.total_usage;
         self.context_tokens = self.session_meta.context_tokens;
         self.session_has_content = !self.messages.is_empty()
@@ -759,16 +774,34 @@ impl App {
         match ev {
             ClientEvent::ReasoningDelta(r) => {
                 self.ensure_assistant_tail();
-                if let Some(TranscriptItem::Assistant { reasoning, .. }) =
+                if let Some(TranscriptItem::Assistant {
+                    reasoning,
+                    reasoning_complete,
+                    ..
+                }) =
                     self.transcript.last_mut()
                 {
+                    *reasoning_complete = false;
                     reasoning.push_str(&r);
                 }
             }
             ClientEvent::TextDelta(t) => {
                 self.ensure_assistant_tail();
-                if let Some(TranscriptItem::Assistant { content, .. }) = self.transcript.last_mut()
+                if let Some(TranscriptItem::Assistant {
+                    reasoning,
+                    content,
+                    reasoning_complete,
+                    reasoning_duration_secs,
+                }) = self.transcript.last_mut()
                 {
+                    if !reasoning.is_empty() && !*reasoning_complete {
+                        let duration = self
+                            .streaming_started_at
+                            .map(|started| started.elapsed().as_secs_f32())
+                            .unwrap_or_default();
+                        *reasoning_complete = true;
+                        *reasoning_duration_secs = Some(duration);
+                    }
                     content.push_str(&t);
                 }
             }
@@ -797,13 +830,23 @@ impl App {
                 self.streaming = false;
                 self.streaming_started_at = None;
                 self.turn_has_context_update = false;
-                if let Some(TranscriptItem::Assistant { content, .. }) = self.transcript.last()
-                    && !content.is_empty()
+                if let Some(TranscriptItem::Assistant {
+                    reasoning,
+                    content,
+                    reasoning_complete,
+                    reasoning_duration_secs,
+                }) = self.transcript.last_mut()
                 {
-                    self.messages.push(ChatMessage {
-                        role: "assistant".into(),
-                        content: content.clone(),
-                    });
+                    if !reasoning.is_empty() && !*reasoning_complete {
+                        *reasoning_complete = true;
+                        *reasoning_duration_secs = Some(0.0);
+                    }
+                    if !content.is_empty() {
+                        self.messages.push(ChatMessage {
+                            role: "assistant".into(),
+                            content: content.clone(),
+                        });
+                    }
                 }
                 if self.session_has_content {
                     self.session_dirty = true;
@@ -877,6 +920,8 @@ impl App {
             self.transcript.push(TranscriptItem::Assistant {
                 reasoning: String::new(),
                 content: String::new(),
+                reasoning_complete: false,
+                reasoning_duration_secs: None,
             });
         }
     }

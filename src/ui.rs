@@ -337,14 +337,48 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                 lines.push(Line::raw(""));
             }
             TranscriptItem::Assistant {
-                reasoning, content, ..
+                reasoning,
+                content,
+                reasoning_complete,
+                reasoning_duration_secs,
             } => {
                 if !reasoning.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        "  💭 ",
-                        Style::default().fg(Color::Gray),
-                    )));
-                    lines.extend(render_markdown_lines(reasoning));
+                    let label = if *reasoning_complete {
+                        match reasoning_duration_secs {
+                            Some(duration) if *duration >= 1.0 => format!(
+                                "Thought for {:.1}s",
+                                duration
+                            ),
+                            _ => "Thought".to_string(),
+                        }
+                    } else {
+                        format!(
+                            "Thinking… {}",
+                            SPINNER[app.spinner_tick % SPINNER.len()]
+                        )
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            "  … ",
+                            Style::default()
+                                .fg(Color::Gray)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            label,
+                            Style::default()
+                                .fg(Color::Gray)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                    for line in render_markdown_lines(reasoning) {
+                        let mut spans = vec![Span::styled(
+                            "  ╎ ",
+                            Style::default().fg(Color::DarkGray),
+                        )];
+                        spans.extend(line.spans);
+                        lines.push(Line::from(spans));
+                    }
                 }
                 lines.extend(render_markdown_lines(content));
                 lines.push(Line::raw(""));

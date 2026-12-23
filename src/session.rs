@@ -846,6 +846,8 @@ mod tests {
                     TranscriptItem::Assistant {
                         reasoning: String::new(),
                         content,
+                        reasoning_complete: false,
+                        reasoning_duration_secs: None,
                     }
                 }
             })
