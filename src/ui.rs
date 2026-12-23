@@ -311,6 +311,9 @@ fn render_markdown_lines(content: &str) -> Vec<Line<'static>> {
 fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     app.transcript_rect = area;
     app.tool_output_hit_rects.clear();
+    let inner_width = area.width.saturating_sub(3).max(1);
+    let inner_height = area.height.saturating_sub(2);
+    app.transcript_text_rect = Rect::new(area.x + 1, area.y + 1, inner_width, inner_height);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut output_ranges: Vec<(usize, usize, usize)> = Vec::new();
 
@@ -457,8 +460,6 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    let inner_width = area.width.saturating_sub(3).max(1);
-    let inner_height = area.height.saturating_sub(2);
     let mut visual_offsets = Vec::with_capacity(lines.len() + 1);
     let mut visual_line_count = 0usize;
     for line in &lines {
@@ -510,6 +511,29 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     frame.render_widget(para.scroll((scroll, 0)), area);
+    app.transcript_visible_cells = (0..inner_height)
+        .map(|row| {
+            let mut cells = Vec::with_capacity(inner_width as usize);
+            let mut continuation_cells = 0;
+            for column in 0..inner_width {
+                if continuation_cells > 0 {
+                    cells.push(String::new());
+                    continuation_cells -= 1;
+                    continue;
+                }
+                let symbol = frame.buffer_mut()[(
+                    app.transcript_text_rect.x + column,
+                    app.transcript_text_rect.y + row,
+                )]
+                    .symbol()
+                    .to_string();
+                continuation_cells =
+                    unicode_width::UnicodeWidthStr::width(symbol.as_str()).saturating_sub(1);
+                cells.push(symbol);
+            }
+            cells
+        })
+        .collect();
     if area.width >= 4 && inner_height > 0 {
         let scrollbar_area = Rect::new(area.x + area.width - 2, area.y + 1, 1, inner_height);
         app.transcript_scrollbar_rect = scrollbar_area;
@@ -554,6 +578,37 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
         );
     } else {
         app.transcript_bottom_button_rect = Rect::default();
+    }
+
+    if let Some((anchor, head)) = app.transcript_selection {
+        let (start, end) = if (anchor.row, anchor.column) <= (head.row, head.column) {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        for row in start.row..=end.row {
+            if row >= inner_height {
+                continue;
+            }
+            let (from, to) = if start.row == end.row {
+                (start.column, end.column)
+            } else if row == start.row {
+                (start.column, inner_width.saturating_sub(1))
+            } else if row == end.row {
+                (0, end.column)
+            } else {
+                (0, inner_width.saturating_sub(1))
+            };
+            for column in from..=to.min(inner_width.saturating_sub(1)) {
+                let position = ratatui::layout::Position::new(
+                    app.transcript_text_rect.x + column,
+                    app.transcript_text_rect.y + row,
+                );
+                if !app.transcript_bottom_button_rect.contains(position) {
+                    frame.buffer_mut()[(position.x, position.y)].set_bg(Color::Blue);
+                }
+            }
+        }
     }
 }
 
@@ -1177,11 +1232,7 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let copy_hint = if app.text_selection_mode {
-        "Select text to copy │ Ctrl+V resume"
-    } else {
-        "Ctrl+V copy mode"
-    };
+    let copy_hint = "Click+drag to select/copy";
     if !app.net.online {
         let text = format!(
             " ⚠ 内核未连接 ({}) │ {copy_hint} │ PgUp/PgDn scroll │ Ctrl+C quit",

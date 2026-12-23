@@ -6,6 +6,7 @@ mod subs;
 mod ui;
 
 use app::{App, TranscriptItem, ViewMode};
+use base64::Engine;
 use clap::Parser;
 use client::{
     ClientEvent, MynetClient, RunIdRegistry, filter_owned_run_events, register_descendant_run_ids,
@@ -15,6 +16,7 @@ use crossterm::event::{
     EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -241,16 +243,31 @@ async fn run_loop(
                         {
                             app.begin_transcript_scrollbar_drag(mouse.row);
                         }
+                        MouseEventKind::Down(MouseButton::Left)
+                            if app.view_mode == ViewMode::Chat =>
+                        {
+                            if !app.begin_transcript_selection(pos) {
+                                app.toggle_tool_output_at(pos);
+                            }
+                        }
                         MouseEventKind::Drag(MouseButton::Left)
                             if app.view_mode == ViewMode::Chat =>
                         {
-                            app.drag_transcript_scrollbar_to(mouse.row);
+                            if app.transcript_selection_anchor.is_some() {
+                                app.update_transcript_selection(pos);
+                            } else {
+                                app.drag_transcript_scrollbar_to(mouse.row);
+                            }
                         }
                         MouseEventKind::Up(MouseButton::Left) => {
                             app.end_transcript_scrollbar_drag();
-                        }
-                        MouseEventKind::Down(MouseButton::Left) if app.view_mode == ViewMode::Chat => {
-                            app.toggle_tool_output_at(pos);
+                            let (selected_text, click) = app.end_transcript_selection(pos);
+                            if let Some(position) = click {
+                                app.toggle_tool_output_at(position);
+                            }
+                            if let Some(text) = selected_text {
+                                copy_to_clipboard(terminal, &text)?;
+                            }
                         }
                         MouseEventKind::ScrollUp => {
                             if app.view_mode == ViewMode::Chat {
@@ -288,20 +305,9 @@ async fn run_loop(
                         _ => {}
                     }
                 } else if let Event::Key(key) = te && key.kind == KeyEventKind::Press {
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && key.code == KeyCode::Char('v')
-                    {
-                        app.text_selection_mode = !app.text_selection_mode;
-                        if app.text_selection_mode {
-                            execute!(terminal.backend_mut(), DisableMouseCapture)?;
-                        } else {
-                            execute!(terminal.backend_mut(), EnableMouseCapture)?;
-                        }
-                    } else {
-                        handle_key(&mut app, key, &client, &ev_tx, &actor, &run_ids).await;
-                        if let Some(snap) = app.take_persist_snapshot() {
-                            actor.save_async(snap);
-                        }
+                    handle_key(&mut app, key, &client, &ev_tx, &actor, &run_ids).await;
+                    if let Some(snap) = app.take_persist_snapshot() {
+                        actor.save_async(snap);
                     }
                 } else if let Event::Paste(text) = te
                     && app.view_mode == ViewMode::Chat
@@ -366,6 +372,14 @@ async fn load_session_by_id(app: &mut App, actor: &PersistenceActor, id: &str) {
             }
         }
     }
+}
+
+fn copy_to_clipboard(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    text: &str,
+) -> io::Result<()> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    execute!(terminal.backend_mut(), Print(format!("\x1b]52;c;{encoded}\x07")))
 }
 
 async fn handle_key(
@@ -905,7 +919,7 @@ async fn handle_key(
         KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::ALT) => {
             app.scroll_transcript_down(3);
         }
-        KeyCode::Char(c) => app.insert_char(c),
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => app.insert_char(c),
         _ => {}
     }
 }

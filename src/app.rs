@@ -17,6 +17,12 @@ pub enum ViewMode {
     Sessions,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranscriptPoint {
+    pub row: u16,
+    pub column: u16,
+}
+
 #[derive(Default)]
 pub struct SessionPickerState {
     pub all_sessions: Vec<SessionMeta>,
@@ -332,11 +338,16 @@ pub struct App {
     pub scroll_offset: u16,
     pub transcript_max_scroll: u16,
     pub auto_scroll: bool,
-    pub text_selection_mode: bool,
     pub transcript_rect: ratatui::layout::Rect,
     pub transcript_bottom_button_rect: ratatui::layout::Rect,
     pub transcript_scrollbar_rect: ratatui::layout::Rect,
     pub transcript_scrollbar_drag_grab: Option<u16>,
+    pub transcript_text_rect: ratatui::layout::Rect,
+    pub transcript_visible_cells: Vec<Vec<String>>,
+    pub transcript_selection: Option<(TranscriptPoint, TranscriptPoint)>,
+    pub transcript_selection_anchor: Option<TranscriptPoint>,
+    pub transcript_selection_dragged: bool,
+    pub transcript_pending_click: Option<ratatui::layout::Position>,
     pub expanded_tool_outputs: std::collections::HashSet<usize>,
     pub tool_output_hit_rects: Vec<(usize, ratatui::layout::Rect)>,
     pub composer_rect: ratatui::layout::Rect,
@@ -416,11 +427,16 @@ impl App {
             scroll_offset: 0,
             transcript_max_scroll: 0,
             auto_scroll: true,
-            text_selection_mode: false,
             transcript_rect: ratatui::layout::Rect::default(),
             transcript_bottom_button_rect: ratatui::layout::Rect::default(),
             transcript_scrollbar_rect: ratatui::layout::Rect::default(),
             transcript_scrollbar_drag_grab: None,
+            transcript_text_rect: ratatui::layout::Rect::default(),
+            transcript_visible_cells: Vec::new(),
+            transcript_selection: None,
+            transcript_selection_anchor: None,
+            transcript_selection_dragged: false,
+            transcript_pending_click: None,
             expanded_tool_outputs: std::collections::HashSet::new(),
             tool_output_hit_rects: Vec::new(),
             composer_rect: ratatui::layout::Rect::default(),
@@ -562,6 +578,7 @@ impl App {
     }
 
     pub fn scroll_transcript_up(&mut self, amount: u16) {
+        self.clear_transcript_selection();
         self.auto_scroll = false;
         self.scroll_offset = self
             .scroll_offset
@@ -570,6 +587,7 @@ impl App {
     }
 
     pub fn scroll_transcript_down(&mut self, amount: u16) {
+        self.clear_transcript_selection();
         self.scroll_offset = self
             .scroll_offset
             .saturating_add(amount)
@@ -578,6 +596,7 @@ impl App {
     }
 
     pub fn jump_to_transcript_bottom(&mut self) {
+        self.clear_transcript_selection();
         self.scroll_offset = self.transcript_max_scroll;
         self.auto_scroll = true;
     }
@@ -610,6 +629,7 @@ impl App {
     }
 
     pub fn begin_transcript_scrollbar_drag(&mut self, row: u16) {
+        self.clear_transcript_selection();
         let track = self.transcript_scrollbar_rect;
         let (thumb, travel) = self.scrollbar_thumb_metrics();
         if track.height == 0 || travel == 0 || self.transcript_max_scroll == 0 {
@@ -644,6 +664,118 @@ impl App {
 
     pub fn end_transcript_scrollbar_drag(&mut self) {
         self.transcript_scrollbar_drag_grab = None;
+    }
+
+    fn clear_transcript_selection(&mut self) {
+        self.transcript_selection = None;
+        self.transcript_selection_anchor = None;
+        self.transcript_selection_dragged = false;
+        self.transcript_pending_click = None;
+    }
+
+    fn transcript_point(&self, position: ratatui::layout::Position) -> Option<TranscriptPoint> {
+        let rect = self.transcript_text_rect;
+        if rect.width == 0 || rect.height == 0 {
+            return None;
+        }
+        Some(TranscriptPoint {
+            row: position
+                .y
+                .saturating_sub(rect.y)
+                .min(rect.height.saturating_sub(1)),
+            column: position
+                .x
+                .saturating_sub(rect.x)
+                .min(rect.width.saturating_sub(1)),
+        })
+    }
+
+    pub fn begin_transcript_selection(&mut self, position: ratatui::layout::Position) -> bool {
+        if !self.transcript_text_rect.contains(position) {
+            return false;
+        }
+        let Some(point) = self.transcript_point(position) else {
+            return false;
+        };
+        self.clear_transcript_selection();
+        self.transcript_selection_anchor = Some(point);
+        self.transcript_selection_dragged = false;
+        self.transcript_pending_click = Some(position);
+        true
+    }
+
+    pub fn update_transcript_selection(&mut self, position: ratatui::layout::Position) {
+        let Some(anchor) = self.transcript_selection_anchor else {
+            return;
+        };
+        let Some(head) = self.transcript_point(position) else {
+            return;
+        };
+        self.transcript_selection_dragged |= anchor != head;
+        self.transcript_selection = if self.transcript_selection_dragged && anchor != head {
+            Some((anchor, head))
+        } else {
+            None
+        };
+    }
+
+    pub fn end_transcript_selection(
+        &mut self,
+        position: ratatui::layout::Position,
+    ) -> (Option<String>, Option<ratatui::layout::Position>) {
+        if self.transcript_selection_anchor.is_none() {
+            return (None, None);
+        }
+        self.update_transcript_selection(position);
+        let click = if self.transcript_selection_dragged {
+            None
+        } else {
+            self.transcript_pending_click
+        };
+        let selected_text = if self.transcript_selection_dragged {
+            self.selected_transcript_text()
+        } else {
+            self.transcript_selection = None;
+            None
+        };
+        self.transcript_selection_anchor = None;
+        self.transcript_pending_click = None;
+        self.transcript_selection_dragged = false;
+        (selected_text, click)
+    }
+
+    fn selected_transcript_text(&self) -> Option<String> {
+        let (anchor, head) = self.transcript_selection?;
+        let (start, end) = if (anchor.row, anchor.column) <= (head.row, head.column) {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        let mut selected = String::new();
+        for (index, row) in (start.row..=end.row).enumerate() {
+            let cells = self.transcript_visible_cells.get(row as usize)?;
+            let from = if row == start.row {
+                start.column
+            } else {
+                0
+            } as usize;
+            let to = if row == end.row {
+                end.column.saturating_add(1)
+            } else {
+                cells.len() as u16
+            } as usize;
+            let line = cells
+                .iter()
+                .skip(from)
+                .take(to.saturating_sub(from))
+                .map(String::as_str)
+                .collect::<String>();
+            if index > 0 {
+                selected.push('\n');
+            }
+            selected.push_str(line.trim_end());
+        }
+        (!selected.is_empty()).then_some(selected)
     }
 
     pub fn toggle_tool_output_at(&mut self, position: ratatui::layout::Position) -> bool {
@@ -1064,6 +1196,37 @@ mod tests {
 
         assert_eq!(config.activate_channel(0).unwrap().priority, 3);
         assert_eq!(config.active_channel_index(), Some(0));
+    }
+
+    #[test]
+    fn transcript_drag_selects_visible_text_for_copy() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript_text_rect = ratatui::layout::Rect::new(10, 5, 6, 2);
+        app.transcript_visible_cells = vec![
+            "hello ".chars().map(|c| c.to_string()).collect(),
+            "world ".chars().map(|c| c.to_string()).collect(),
+        ];
+
+        assert!(app.begin_transcript_selection(ratatui::layout::Position::new(10, 5)));
+        app.update_transcript_selection(ratatui::layout::Position::new(14, 5));
+        let (selected, click) =
+            app.end_transcript_selection(ratatui::layout::Position::new(14, 5));
+
+        assert_eq!(selected.as_deref(), Some("hello"));
+        assert_eq!(click, None);
+    }
+
+    #[test]
+    fn transcript_click_is_deferred_for_existing_click_actions() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript_text_rect = ratatui::layout::Rect::new(10, 5, 6, 2);
+        let click_pos = ratatui::layout::Position::new(12, 5);
+
+        assert!(app.begin_transcript_selection(click_pos));
+        let (selected, click) = app.end_transcript_selection(click_pos);
+
+        assert_eq!(selected, None);
+        assert_eq!(click, Some(click_pos));
     }
 
     #[test]
