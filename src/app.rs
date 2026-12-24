@@ -23,6 +23,43 @@ pub struct TranscriptPoint {
     pub column: u16,
 }
 
+fn selected_text_from_cells(
+    cells: &[Vec<String>],
+    selection: Option<(TranscriptPoint, TranscriptPoint)>,
+) -> Option<String> {
+    let (anchor, head) = selection?;
+    let (start, end) = if (anchor.row, anchor.column) <= (head.row, head.column) {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    };
+    let mut selected = String::new();
+    for (index, row) in (start.row..=end.row).enumerate() {
+        let cells = cells.get(row as usize)?;
+        let from = if row == start.row {
+            start.column
+        } else {
+            0
+        } as usize;
+        let to = if row == end.row {
+            end.column.saturating_add(1)
+        } else {
+            cells.len() as u16
+        } as usize;
+        let line = cells
+            .iter()
+            .skip(from)
+            .take(to.saturating_sub(from))
+            .map(String::as_str)
+            .collect::<String>();
+        if index > 0 {
+            selected.push('\n');
+        }
+        selected.push_str(line.trim_end());
+    }
+    (!selected.is_empty()).then_some(selected)
+}
+
 #[derive(Default)]
 pub struct SessionPickerState {
     pub all_sessions: Vec<SessionMeta>,
@@ -152,7 +189,7 @@ pub struct ChannelForm {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
-    pub max_tokens: String,
+    pub max_context_tokens: String,
     pub enabled: bool,
     pub priority: String,
 }
@@ -167,7 +204,7 @@ impl ChannelForm {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
             model: "gpt-4o".to_string(),
-            max_tokens: "0".to_string(),
+            max_context_tokens: "0".to_string(),
             enabled: true,
             priority: "1".to_string(),
         }
@@ -182,7 +219,7 @@ impl ChannelForm {
             base_url: ch.base_url.clone(),
             api_key: ch.api_key.clone(),
             model: ch.model.clone(),
-            max_tokens: ch.max_tokens.to_string(),
+            max_context_tokens: ch.max_context_tokens.to_string(),
             enabled: ch.enabled,
             priority: ch.priority.to_string(),
         }
@@ -211,7 +248,11 @@ impl ChannelForm {
             base_url: self.base_url.trim().to_string(),
             api_key: self.api_key.trim().to_string(),
             model: self.model.trim().to_string(),
-            max_tokens: self.max_tokens.trim().parse::<u32>().unwrap_or(0),
+            max_context_tokens: self
+                .max_context_tokens
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0),
             enabled: self.enabled,
             priority: self.priority.trim().parse::<i32>().unwrap_or(1),
         }
@@ -352,6 +393,11 @@ pub struct App {
     pub transcript_selection_anchor: Option<TranscriptPoint>,
     pub transcript_selection_dragged: bool,
     pub transcript_pending_click: Option<ratatui::layout::Position>,
+    pub composer_text_rect: ratatui::layout::Rect,
+    pub composer_visible_cells: Vec<Vec<String>>,
+    pub composer_selection: Option<(TranscriptPoint, TranscriptPoint)>,
+    pub composer_selection_anchor: Option<TranscriptPoint>,
+    pub composer_selection_dragged: bool,
     pub expanded_tool_outputs: std::collections::HashSet<usize>,
     pub tool_output_hit_rects: Vec<(usize, ratatui::layout::Rect)>,
     pub composer_rect: ratatui::layout::Rect,
@@ -441,6 +487,11 @@ impl App {
             transcript_selection_anchor: None,
             transcript_selection_dragged: false,
             transcript_pending_click: None,
+            composer_text_rect: ratatui::layout::Rect::default(),
+            composer_visible_cells: Vec::new(),
+            composer_selection: None,
+            composer_selection_anchor: None,
+            composer_selection_dragged: false,
             expanded_tool_outputs: std::collections::HashSet::new(),
             tool_output_hit_rects: Vec::new(),
             composer_rect: ratatui::layout::Rect::default(),
@@ -472,6 +523,7 @@ impl App {
     }
 
     pub fn insert_char(&mut self, c: char) {
+        self.clear_composer_selection();
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
         self.cmd_selected = 0;
@@ -479,6 +531,7 @@ impl App {
     }
 
     pub fn insert_text(&mut self, text: &str) {
+        self.clear_composer_selection();
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = normalized
             .chars()
@@ -491,6 +544,7 @@ impl App {
     }
 
     pub fn backspace(&mut self) {
+        self.clear_composer_selection();
         if self.cursor == 0 {
             return;
         }
@@ -506,6 +560,7 @@ impl App {
     }
 
     pub fn move_left(&mut self) {
+        self.clear_composer_selection();
         if self.cursor > 0 {
             self.cursor = self.input[..self.cursor]
                 .char_indices()
@@ -517,6 +572,7 @@ impl App {
     }
 
     pub fn move_right(&mut self) {
+        self.clear_composer_selection();
         if self.cursor < self.input.len()
             && let Some(ch) = self.input[self.cursor..].chars().next()
         {
@@ -526,6 +582,7 @@ impl App {
     }
 
     pub fn history_prev(&mut self) {
+        self.clear_composer_selection();
         if self.history.is_empty() {
             return;
         }
@@ -541,6 +598,7 @@ impl App {
     }
 
     pub fn history_next(&mut self) {
+        self.clear_composer_selection();
         let Some(idx) = self.history_idx else {
             return;
         };
@@ -558,6 +616,7 @@ impl App {
     }
 
     pub fn take_input(&mut self) -> String {
+        self.clear_composer_selection();
         let s = std::mem::take(&mut self.input);
         self.cursor = 0;
         self.history_idx = None;
@@ -701,6 +760,7 @@ impl App {
         let Some(point) = self.transcript_point(position) else {
             return false;
         };
+        self.clear_composer_selection();
         self.clear_transcript_selection();
         self.transcript_selection_anchor = Some(point);
         self.transcript_selection_dragged = false;
@@ -749,37 +809,79 @@ impl App {
     }
 
     fn selected_transcript_text(&self) -> Option<String> {
-        let (anchor, head) = self.transcript_selection?;
-        let (start, end) = if (anchor.row, anchor.column) <= (head.row, head.column) {
-            (anchor, head)
-        } else {
-            (head, anchor)
-        };
-        let mut selected = String::new();
-        for (index, row) in (start.row..=end.row).enumerate() {
-            let cells = self.transcript_visible_cells.get(row as usize)?;
-            let from = if row == start.row {
-                start.column
-            } else {
-                0
-            } as usize;
-            let to = if row == end.row {
-                end.column.saturating_add(1)
-            } else {
-                cells.len() as u16
-            } as usize;
-            let line = cells
-                .iter()
-                .skip(from)
-                .take(to.saturating_sub(from))
-                .map(String::as_str)
-                .collect::<String>();
-            if index > 0 {
-                selected.push('\n');
-            }
-            selected.push_str(line.trim_end());
+        selected_text_from_cells(&self.transcript_visible_cells, self.transcript_selection)
+    }
+
+    pub fn clear_composer_selection(&mut self) {
+        self.composer_selection = None;
+        self.composer_selection_anchor = None;
+        self.composer_selection_dragged = false;
+    }
+
+    fn composer_point(&self, position: ratatui::layout::Position) -> Option<TranscriptPoint> {
+        let rect = self.composer_text_rect;
+        if rect.width == 0 || rect.height == 0 {
+            return None;
         }
-        (!selected.is_empty()).then_some(selected)
+        Some(TranscriptPoint {
+            row: position
+                .y
+                .saturating_sub(rect.y)
+                .min(rect.height.saturating_sub(1)),
+            column: position
+                .x
+                .saturating_sub(rect.x)
+                .min(rect.width.saturating_sub(1)),
+        })
+    }
+
+    pub fn begin_composer_selection(&mut self, position: ratatui::layout::Position) -> bool {
+        if !self.composer_text_rect.contains(position) {
+            return false;
+        }
+        let Some(point) = self.composer_point(position) else {
+            return false;
+        };
+        self.clear_transcript_selection();
+        self.clear_composer_selection();
+        self.composer_selection_anchor = Some(point);
+        true
+    }
+
+    pub fn update_composer_selection(&mut self, position: ratatui::layout::Position) {
+        let Some(anchor) = self.composer_selection_anchor else {
+            return;
+        };
+        let Some(head) = self.composer_point(position) else {
+            return;
+        };
+        self.composer_selection_dragged |= anchor != head;
+        self.composer_selection = if self.composer_selection_dragged && anchor != head {
+            Some((anchor, head))
+        } else {
+            None
+        };
+    }
+
+    pub fn end_composer_selection(
+        &mut self,
+        position: ratatui::layout::Position,
+    ) -> Option<String> {
+        if self.composer_selection_anchor.is_none() {
+            return None;
+        }
+        self.update_composer_selection(position);
+        let selected_text = self
+            .composer_selection_dragged
+            .then(|| self.selected_composer_text())
+            .flatten();
+        self.composer_selection_anchor = None;
+        self.composer_selection_dragged = false;
+        selected_text
+    }
+
+    fn selected_composer_text(&self) -> Option<String> {
+        selected_text_from_cells(&self.composer_visible_cells, self.composer_selection)
     }
 
     pub fn toggle_tool_output_at(&mut self, position: ratatui::layout::Position) -> bool {
@@ -1231,6 +1333,25 @@ mod tests {
 
         assert_eq!(selected, None);
         assert_eq!(click, Some(click_pos));
+    }
+
+    #[test]
+    fn composer_drag_selects_visible_text_for_copy() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.composer_text_rect = ratatui::layout::Rect::new(10, 5, 6, 2);
+        app.composer_visible_cells = vec![
+            "hello ".chars().map(|c| c.to_string()).collect(),
+            "world ".chars().map(|c| c.to_string()).collect(),
+        ];
+
+        assert!(app.begin_composer_selection(ratatui::layout::Position::new(10, 5)));
+        app.update_composer_selection(ratatui::layout::Position::new(14, 5));
+
+        assert_eq!(
+            app.end_composer_selection(ratatui::layout::Position::new(14, 5))
+                .as_deref(),
+            Some("hello")
+        );
     }
 
     #[test]

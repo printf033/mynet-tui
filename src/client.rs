@@ -856,8 +856,9 @@ impl MynetClient {
     }
 }
 
-/// Infer a model's context window following Codewhale's strategy:
-/// 1) known model family catalog, 2) explicit `Nk` suffix hint (8..=1024).
+/// Infer a model's context window from an explicit `Nk` hint embedded
+/// in the model name (8..=1024). No hardcoded family catalog: guessing
+/// is error-prone, so anything without an explicit hint stays unknown.
 pub fn infer_context_window_for_model(model: &str) -> Option<u64> {
     let m = model.trim().to_ascii_lowercase();
     if m.is_empty() {
@@ -868,31 +869,6 @@ pub fn infer_context_window_for_model(model: &str) -> Option<u64> {
         return Some(n);
     }
 
-    if m.starts_with("gemini-") {
-        return Some(1_048_576);
-    }
-    if m.starts_with("claude-") {
-        return Some(200_000);
-    }
-    if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
-        return Some(200_000);
-    }
-    if m.starts_with("gpt-4o")
-        || m.starts_with("gpt-4-turbo")
-        || m.starts_with("gpt-4.1")
-        || m.starts_with("gpt-5")
-    {
-        return Some(128_000);
-    }
-    if m.starts_with("deepseek-v4") {
-        return Some(1_000_000);
-    }
-    if m.starts_with("deepseek-") {
-        return Some(128_000);
-    }
-    if m.starts_with("qwen") {
-        return Some(128_000);
-    }
     None
 }
 
@@ -984,25 +960,19 @@ mod tests {
     }
 
     #[test]
-    fn infers_context_window_like_codewhale() {
-        assert_eq!(
-            infer_context_window_for_model("gemini-2.5-pro"),
-            Some(1_048_576)
-        );
-        assert_eq!(
-            infer_context_window_for_model("claude-3-7-sonnet"),
-            Some(200_000)
-        );
-        assert_eq!(infer_context_window_for_model("gpt-4o"), Some(128_000));
-        assert_eq!(
-            infer_context_window_for_model("deepseek-v4"),
-            Some(1_000_000)
-        );
+    fn infers_context_window_only_from_explicit_hint() {
+        // No hardcoded family guessing: names without an explicit
+        // `Nk` hint must stay unknown.
+        assert_eq!(infer_context_window_for_model("gemini-2.5-pro"), None);
+        assert_eq!(infer_context_window_for_model("claude-3-7-sonnet"), None);
+        assert_eq!(infer_context_window_for_model("gpt-4o"), None);
+        assert_eq!(infer_context_window_for_model("deepseek-v4"), None);
+        assert_eq!(infer_context_window_for_model("unknown-model"), None);
+        // Explicit `Nk` hints are still honored.
         assert_eq!(infer_context_window_for_model("my-model-32k"), Some(32_000));
         assert_eq!(
             infer_context_window_for_model("custom_128k_chat"),
             Some(128_000)
         );
-        assert_eq!(infer_context_window_for_model("unknown-model"), None);
     }
 }

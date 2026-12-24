@@ -10,6 +10,11 @@ use ratatui::widgets::{
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// Collapsed thinking preview line count. Codewhale uses 3 while streaming
+/// (thinking_checkpoint.rs THINKING_STREAMING_PREVIEW_LINE_LIMIT); settled
+/// blocks start collapsed at the same depth and expand on click.
+const THINKING_PREVIEW_LINES: usize = 3;
+
 fn context_percent(context_tokens: u64, context_window_tokens: Option<u64>) -> String {
     match context_window_tokens.filter(|limit| *limit > 0) {
         Some(limit) => format!(
@@ -20,12 +25,221 @@ fn context_percent(context_tokens: u64, context_window_tokens: Option<u64>) -> S
     }
 }
 
+#[allow(dead_code)]
 fn tool_label(agent_id: &str, name: &str) -> String {
     if agent_id.is_empty() || agent_id == "default" {
         name.to_string()
     } else {
         format!("{agent_id}/{name}")
     }
+}
+
+/// One-line, width-truncated summary of the tool call args, used on the
+/// header line (Codewhale shows "tool · <summary>…" there).
+fn arg_summary(args: &str, width: usize) -> String {
+    let trimmed = args.trim();
+    if trimmed.is_empty() || width == 0 {
+        return String::new();
+    }
+    let flat = trimmed.replace('\n', " ");
+    let count = flat.chars().count();
+    if count <= width {
+        flat
+    } else {
+        let shown: String = flat.chars().take(width.saturating_sub(1)).collect();
+        format!("{shown}…")
+    }
+}
+
+/// Detail-block rendering of bash call args: prefer the JSON `command` field
+/// so the shell command (flags like `-n`, arguments included) is shown whole,
+/// per Codewhale's "▏ command:" rows. Falls back to the raw args JSON.
+#[allow(dead_code)]
+fn format_args_detail(args: &str, width: usize) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(args) {
+        if let Some(cmd) = value.get("command").and_then(|v| v.as_str()) {
+            let trimmed = cmd.trim_end();
+            if width > 0 && trimmed.chars().count() > width {
+                let shown: String = trimmed.chars().take(width.saturating_sub(1)).collect();
+                return format!("command: {shown}…");
+            }
+            return format!("command: {trimmed}");
+        }
+    }
+    args.trim().to_string()
+}
+
+/// Tool families mirror the Codewhale display model (see its
+/// crates/tui/src/tui/widgets/tool_card.rs): each tool name routes to a
+/// family with its own glyph and color, so dense tool runs stay legible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolFamily {
+    Read,
+    Patch,
+    Run,
+    Find,
+    Think,
+    Generic,
+}
+
+fn tool_family_for_name(name: &str) -> ToolFamily {
+    let n = name.to_ascii_lowercase();
+    if matches!(n.as_str(), "read" | "view" | "webfetch" | "web_fetch") || n.contains("read") {
+        return ToolFamily::Read;
+    }
+    if matches!(n.as_str(), "write" | "edit" | "patch") || n.contains("write") || n.contains("edit") {
+        return ToolFamily::Patch;
+    }
+    if matches!(n.as_str(), "bash" | "shell" | "exec" | "run") || n.contains("bash") || n.contains("exec") {
+        return ToolFamily::Run;
+    }
+    if matches!(n.as_str(), "grep" | "glob" | "ls" | "find" | "search")
+        || n.contains("grep")
+        || n.contains("glob")
+        || n.contains("search")
+    {
+        return ToolFamily::Find;
+    }
+    if matches!(n.as_str(), "todo" | "plan" | "think") || n.contains("todo") || n.contains("plan") {
+        return ToolFamily::Think;
+    }
+    ToolFamily::Generic
+}
+
+fn family_glyph(family: ToolFamily) -> &'static str {
+    match family {
+        ToolFamily::Read => "\u{25B7}",          // ▷
+        ToolFamily::Patch => "\u{25C6}",         // ◆
+        ToolFamily::Run => "\u{25B6}",           // ▶
+        ToolFamily::Find => "\u{2315}",          // ⌕
+        ToolFamily::Think => "\u{2026}",         // …
+        ToolFamily::Generic => "\u{2022}",       // •
+    }
+}
+
+fn family_style(family: ToolFamily) -> Style {
+    let color = match family {
+        ToolFamily::Read => Color::Cyan,
+        ToolFamily::Patch => Color::Magenta,
+        ToolFamily::Run => Color::Yellow,
+        ToolFamily::Find => Color::Green,
+        ToolFamily::Think => Color::Blue,
+        ToolFamily::Generic => Color::Magenta,
+    };
+    Style::default().fg(color).add_modifier(Modifier::BOLD)
+}
+
+/// Pull a string field out of a JSON object of tool args.
+fn extract_json_str(args: &str, field: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(args)
+        .ok()?
+        .get(field)?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Codewhale never prints the raw tool-args JSON blob: the shell card header
+/// shows a command-line form (`$ <first command line>`, history.rs
+/// command_header_summary), while every other family shows a semantic
+/// `key: value` summary picked from the family's preferred argument keys
+/// (tool_card.rs tool_header_summary_for_name).
+fn header_summary_for_tool(name: &str, args: &str) -> Option<String> {
+    let family = tool_family_for_name(name);
+    let parsed = serde_json::from_str::<serde_json::Value>(args).ok()?;
+    let preferred_keys: &[&str] = match family {
+        ToolFamily::Read | ToolFamily::Patch => &["path", "file", "target", "content"],
+        ToolFamily::Run => &["command", "cmd", "script"],
+        ToolFamily::Find => &["query", "pattern", "path", "scope"],
+        ToolFamily::Think | ToolFamily::Generic => &["query", "path", "command", "prompt"],
+    };
+    let mut picked: Option<String> = None;
+    for key in preferred_keys {
+        if let Some(value) = parsed.get(key).and_then(|v| v.as_str()) {
+            let flat = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !flat.trim().is_empty() {
+                picked = Some(flat.trim().to_string());
+                break;
+            }
+        }
+    }
+    if matches!(family, ToolFamily::Run) {
+        // Shell card: "$ pwd && ls -la", exactly like the Codewhale header.
+        let body = picked.unwrap_or_else(|| args.trim().to_string());
+        let first_line = body.lines().next().unwrap_or("").trim();
+        return Some(if first_line.is_empty() {
+            String::new()
+        } else {
+            format!("$ {first_line}")
+        });
+    }
+    picked
+}
+
+/// Render tool args as the Codewhale-style detail rows: shell commands go on
+/// a `▏ command:` row, other tools on a `▏ args:` key row — never a raw
+/// multi-key JSON dump.
+fn render_args_detail(name: &str, args: &str, width: usize, rail: Color) -> Vec<Line<'static>> {
+    if name == "bash" || name == "exec_shell" {
+        let cmd = extract_json_str(args, "command").unwrap_or_else(|| args.trim().to_string());
+        return card_kv_detail("command", cmd.trim_end(), width, rail);
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(args) {
+        if let Some(object) = value.as_object() {
+            let mut rows = Vec::new();
+            for (key, val) in object {
+                let text = match val {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                rows.extend(card_kv_detail(key, text.trim_end(), width, rail));
+            }
+            if !rows.is_empty() {
+                return rows;
+            }
+        }
+    }
+    card_kv_detail("args", args.trim(), width, rail)
+}
+
+/// Codewhale render_card_detail_line: `▏ label:` followed by the value,
+/// with wrapped continuation rows aligned under the label.
+fn card_kv_detail(
+    label: &str,
+    value: &str,
+    value_width: usize,
+    value_color: Color,
+) -> Vec<Line<'static>> {
+    let prefix = format!("▏ {label}: ");
+    let mut out = Vec::new();
+    let value = value.trim_end();
+    if value_width == 0 {
+        return out;
+    }
+    for (i, chunk) in value.split_inclusive('\n').enumerate() {
+        let chunk = chunk.trim_end_matches('\n');
+        let chars: Vec<char> = chunk.chars().collect();
+        let mut start = 0;
+        let first_prefix = if i == 0 {
+            prefix.clone()
+        } else {
+            // Continuation rows: pad with spaces so text aligns under the label.
+            " ".repeat(prefix.chars().count())
+        };
+        while start < chars.len() || start == 0 && chars.is_empty() {
+            let end = (start + value_width).min(chars.len());
+            let text: String = chars[start..end].iter().collect();
+            let p = if start == 0 { first_prefix.clone() } else { String::new() };
+            out.push(Line::from(vec![
+                Span::styled(p, Style::default().fg(Color::DarkGray)),
+                Span::styled(text, Style::default().fg(value_color)),
+            ]));
+            if end >= chars.len() {
+                break;
+            }
+            start = end;
+        }
+    }
+    out
 }
 
 pub fn render(frame: &mut Frame, app: &mut App) {
@@ -217,6 +431,50 @@ fn parse_inline_markdown(line: &str, base_style: Style) -> Vec<Span<'static>> {
     spans
 }
 
+/// Split a logical line at display-width boundaries and give every visual
+/// row the rail prefix. ratatui's widget-level Wrap breaks long rows flush
+/// at the margin (continuation rows carry no spans), so the ╎ rail would
+/// only hug the first row of a wrapped line; Codewhale rails every row of
+/// the reasoning body.
+fn rail_wrap_rows(line: &Line<'static>, rail: Span<'static>, width: usize) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for span in &line.spans {
+        let style = span.style;
+        let chars: Vec<char> = span.content.as_ref().chars().collect();
+        let mut row_start = 0usize;
+        for (idx, &ch) in chars.iter().enumerate() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + w > width {
+                current.push(Span::styled(
+                    chars[row_start..idx].iter().collect::<String>(),
+                    style,
+                ));
+                rows.push(std::mem::take(&mut current));
+                used = w;
+                row_start = idx;
+            } else {
+                used += w;
+            }
+        }
+        if row_start < chars.len() {
+            current.push(Span::styled(
+                chars[row_start..].iter().collect::<String>(),
+                style,
+            ));
+        }
+    }
+    rows.push(current);
+    rows.into_iter()
+        .map(|mut spans| {
+            spans.insert(0, rail.clone());
+            Line::from(spans)
+        })
+        .collect()
+}
+
 fn render_markdown_lines(content: &str) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let mut in_code_block = false;
@@ -360,9 +618,12 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                             SPINNER[app.spinner_tick % SPINNER.len()]
                         )
                     };
+                    // Codewhale thinking cell (history/thinking.rs
+                    // REASONING_OPENER): the "…" header sits flush at the
+                    // left margin, exactly like the tool-card rails below.
                     lines.push(Line::from(vec![
                         Span::styled(
-                            "  … ",
+                            "… ",
                             Style::default()
                                 .fg(Color::Gray)
                                 .add_modifier(Modifier::BOLD),
@@ -374,14 +635,34 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                                 .add_modifier(Modifier::ITALIC),
                         ),
                     ]));
-                    for line in render_markdown_lines(reasoning) {
-                        let mut spans = vec![Span::styled(
-                            "  ╎ ",
-                            Style::default().fg(Color::DarkGray),
-                        )];
-                        spans.extend(line.spans);
-                        lines.push(Line::from(spans));
+                    // Codewhale collapsed thinking body: a fixed-height preview,
+                    // click to expand / collapse. While streaming the preview
+                    // follows the live cursor (keep the newest lines, drop the
+                    // head) so the block stays a stable 3-row window instead of
+                    // growing downward on every token.
+                    let body = render_markdown_lines(reasoning);
+                    let expanded = app.expanded_tool_outputs.contains(&item_idx);
+                    let total = body.len();
+                    let visible = if expanded {
+                        total
+                    } else {
+                        total.min(THINKING_PREVIEW_LINES)
+                    };
+                    let body_start = lines.len();
+                    let rail = Span::styled("╎ ", Style::default().fg(Color::DarkGray));
+                    let body_width = (inner_width as usize).saturating_sub(2).max(1);
+                    for line in body.into_iter().skip(total.saturating_sub(visible)) {
+                        for row in rail_wrap_rows(&line, rail.clone(), body_width) {
+                            lines.push(row);
+                        }
                     }
+                    if !expanded && total > visible {
+                        lines.push(Line::from(Span::styled(
+                            format!("... {} more lines (click to expand)", total - visible),
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                    output_ranges.push((item_idx, body_start, lines.len()));
                 }
                 lines.extend(render_markdown_lines(content));
                 lines.push(Line::raw(""));
@@ -389,57 +670,104 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
             TranscriptItem::Tool {
                 agent_id,
                 name,
-                args: _,
+                args,
                 output,
                 ok,
                 finished,
                 ..
             } => {
-                let badge = if !*finished {
-                    Span::styled(" [running]", Style::default().fg(Color::Yellow))
+                let family = tool_family_for_name(name);
+                // Codewhale card model (history.rs wrap_card_rail +
+                // render_tool_header_with_family_and_summary): the card is
+                // wrapped in a state-coloured rail (╭ first, │ middle, ╰ last),
+                // and the header carries a status symbol *and* a family glyph
+                // (hence "✓ ▶") plus a trailing "· summary" tail.
+                let card_rail = if !*finished {
+                    Color::Yellow
                 } else if *ok {
-                    Span::styled(" [ok]", Style::default().fg(Color::Green))
+                    Color::DarkGray
                 } else {
-                    Span::styled(" [err]", Style::default().fg(Color::Red))
+                    Color::Red
                 };
-                lines.push(Line::from(vec![
-                    Span::styled("  ⚙ ", Style::default().fg(Color::Magenta)),
-                    Span::styled(
-                        tool_label(agent_id, name),
-                        Style::default()
-                            .fg(Color::Magenta)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    badge,
-                ]));
+                let state_word = if !*finished {
+                    "running"
+                } else if *ok {
+                    "done"
+                } else {
+                    "failed"
+                };
+                let status_symbol = if !*finished {
+                    "⠋"
+                } else if *ok {
+                    "✓"
+                } else {
+                    "✗"
+                };
+                let head_width = area.width.saturating_sub(16) as usize;
+                // Codewhale header model (tool_card.rs
+                // tool_header_summary_for_name + command_header_summary):
+                // never dump the args JSON — a shell call reads as "$ cmd",
+                // everything else as a semantic key/value summary. A settled
+                // successful card drops the state word entirely (Codewhale
+                // hides "Success" behind the ✓ mark).
+                let head_summary = header_summary_for_tool(name, args)
+                    .map(|summary| arg_summary(&summary, head_width))
+                    .unwrap_or_default();
+                let mut header = vec![Span::styled(
+                    format!("{status_symbol} {} ", family_glyph(family)),
+                    family_style(family),
+                )];
+                if !*finished || !*ok {
+                    header.push(Span::styled(state_word, Style::default().fg(card_rail)));
+                }
+                if !head_summary.is_empty() {
+                    header.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+                    header.push(Span::styled(
+                        head_summary,
+                        Style::default().fg(Color::Gray),
+                    ));
+                }
+                lines.push(Line::from(header));
+                // Detail block: shell commands on a "▏ command:" row, other
+                // tools on per-key "▏ key: value" rows (Codewhale
+                // render_card_detail_line); wrapped rows align under the label.
+                if !args.is_empty() {
+                    let detail_width = area.width.saturating_sub(8) as usize;
+                    lines.extend(render_args_detail(name, args, detail_width, card_rail));
+                }
                 if !output.is_empty() {
                     let output_lines: Vec<&str> = output.lines().collect();
                     let expanded = app.expanded_tool_outputs.contains(&item_idx);
+                    // Codewhale collapse-guard: failed or still-running output
+                    // stays more visible than completed success output.
+                    let guard = !*finished || !*ok;
+                    let output_style = if guard {
+                        Style::default().fg(Color::Red)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
                     let visible = if expanded {
                         output_lines.len()
+                    } else if guard {
+                        output_lines.len().min(6)
                     } else {
                         output_lines.len().min(2)
                     };
                     let output_start = lines.len();
                     for line in output_lines.iter().take(visible) {
-                        let color = if !*finished || !*ok {
-                            Color::Red
-                        } else {
-                            Color::Gray
-                        };
-                        lines.push(Line::from(Span::styled(
-                            format!("    {line}"),
-                            Style::default().fg(color),
-                        )));
+                        lines.push(Line::from(vec![
+                            Span::styled("▏ output: ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(line.to_string(), output_style),
+                        ]));
                     }
-                    if output_lines.len() > 2 {
-                        let hint = if expanded {
-                            "    [click to collapse]".to_string()
-                        } else {
+                    if !expanded && output_lines.len() > visible {
+                        let hint = if guard {
                             format!(
-                                "    ... {} more lines (click to expand)",
-                                output_lines.len() - 2
+                                "... {} more lines (failed/running, click to expand)",
+                                output_lines.len() - visible
                             )
+                        } else {
+                            format!("... {} more lines (click to expand)", output_lines.len() - visible)
                         };
                         lines.push(Line::from(Span::styled(
                             hint,
@@ -854,6 +1182,7 @@ fn render_composer(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let inner_width = area.width.saturating_sub(2).max(1);
     let inner_height = area.height.saturating_sub(2).max(1);
+    app.composer_text_rect = Rect::new(area.x + 1, area.y + 1, inner_width, inner_height);
     let (lines, (cursor_row, cursor_column)) =
         wrap_composer_input(&app.input, app.cursor, inner_width);
     let max_scroll = lines.len().saturating_sub(inner_height as usize);
@@ -882,6 +1211,54 @@ fn render_composer(frame: &mut Frame, app: &mut App, area: Rect) {
             })),
     );
     frame.render_widget(para.scroll((app.composer_scroll, 0)), area);
+    app.composer_visible_cells = (0..inner_height)
+        .map(|row| {
+            let mut cells = Vec::with_capacity(inner_width as usize);
+            let mut continuation_cells = 0;
+            for column in 0..inner_width {
+                if continuation_cells > 0 {
+                    cells.push(String::new());
+                    continuation_cells -= 1;
+                    continue;
+                }
+                let symbol = frame.buffer_mut()[(
+                    app.composer_text_rect.x + column,
+                    app.composer_text_rect.y + row,
+                )]
+                    .symbol()
+                    .to_string();
+                continuation_cells =
+                    unicode_width::UnicodeWidthStr::width(symbol.as_str()).saturating_sub(1);
+                cells.push(symbol);
+            }
+            cells
+        })
+        .collect();
+    if let Some((anchor, head)) = app.composer_selection {
+        let (start, end) = if (anchor.row, anchor.column) <= (head.row, head.column) {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        for row in start.row..=end.row.min(inner_height.saturating_sub(1)) {
+            let (from, to) = if start.row == end.row {
+                (start.column, end.column)
+            } else if row == start.row {
+                (start.column, inner_width.saturating_sub(1))
+            } else if row == end.row {
+                (0, end.column)
+            } else {
+                (0, inner_width.saturating_sub(1))
+            };
+            for column in from..=to.min(inner_width.saturating_sub(1)) {
+                let position = ratatui::layout::Position::new(
+                    app.composer_text_rect.x + column,
+                    app.composer_text_rect.y + row,
+                );
+                frame.buffer_mut()[(position.x, position.y)].set_bg(Color::Blue);
+            }
+        }
+    }
 
     let cx = (area.x + 1 + cursor_column.min(u16::MAX as usize) as u16)
         .min(area.x + area.width.saturating_sub(2));
@@ -1232,10 +1609,9 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let copy_hint = "Click+drag to select/copy";
     if !app.net.online {
         let text = format!(
-            " ⚠ 内核未连接 ({}) │ {copy_hint} │ PgUp/PgDn scroll │ Ctrl+C quit",
+            " ⚠ 内核未连接 ({}) │ PgUp/PgDn scroll",
             app.clash_url,
         );
         let footer = Paragraph::new(Span::styled(
@@ -1245,7 +1621,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(footer, area);
     } else {
         let text = format!(
-            " API: {} │ {copy_hint} │ PgUp/PgDn scroll │ Ctrl+C quit",
+            " API: {} │ PgUp/PgDn scroll",
             app.clash_url,
         );
         let footer = Paragraph::new(Span::styled(text, Style::default().fg(Color::DarkGray)));
@@ -1545,6 +1921,28 @@ mod tests {
     }
 
     #[test]
+    fn composer_render_records_visible_cells_for_mouse_copy() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.input = "hello world".into();
+        let area = Rect::new(0, 0, 20, 5);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+
+        terminal
+            .draw(|frame| render_composer(frame, &mut app, area))
+            .unwrap();
+
+        assert_eq!(app.composer_text_rect, Rect::new(1, 1, 18, 3));
+        assert_eq!(
+            app.composer_visible_cells[0]
+                .iter()
+                .take(11)
+                .map(String::as_str)
+                .collect::<String>(),
+            "hello world"
+        );
+    }
+
+    #[test]
     fn reasoning_markdown_removes_delimiters() {
         let lines = render_markdown_lines("Thought **bold**");
         let text = lines.iter().map(line_text).collect::<Vec<_>>().concat();
@@ -1631,7 +2029,8 @@ mod tests {
             .draw(|frame| render_transcript(frame, &mut app, area))
             .unwrap();
         let (_, expanded_rect) = app.tool_output_hit_rects[0];
-        assert_eq!(expanded_rect.height, 5);
+        // Expanded now shows all 4 output lines with no trailing hint row.
+        assert_eq!(expanded_rect.height, 4);
 
         assert!(app.toggle_tool_output_at(ratatui::layout::Position::new(
             expanded_rect.x,

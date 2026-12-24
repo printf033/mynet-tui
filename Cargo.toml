@@ -5,6 +5,7 @@ edition = "2024"
 description = "Standalone Codewhale-style TUI client for mynet Core AI Agent"
 
 [dependencies]
+arboard = { version = "3.4", features = ["wayland-data-control"] }
 base64 = "0.23"
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = { version = "0.28", features = ["event-stream"] }

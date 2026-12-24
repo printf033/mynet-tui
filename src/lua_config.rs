@@ -32,7 +32,7 @@ pub struct ChannelConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
-    pub max_tokens: u32,
+    pub max_context_tokens: u32,
     pub enabled: bool,
     pub priority: i32,
 }
@@ -45,7 +45,7 @@ impl Default for ChannelConfig {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
             model: "gpt-4o".to_string(),
-            max_tokens: 0,
+            max_context_tokens: 0,
             enabled: true,
             priority: 1,
         }
@@ -286,7 +286,10 @@ impl LuaConfigDoc {
                 "        model = \"{}\",",
                 escape_lua_str(&ch.model)
             ));
-            new_block.push(format!("        maxTokens = {},", ch.max_tokens));
+            new_block.push(format!(
+                "        maxContextTokens = {},",
+                ch.max_context_tokens
+            ));
             new_block.push(format!("        enabled = {},", ch.enabled));
             new_block.push(format!("        priority = {},", ch.priority));
             new_block.push("    },".to_string());
@@ -407,7 +410,9 @@ fn parse_channels(lines: &[String]) -> Vec<ChannelConfig> {
                         "baseUrl" => ch.base_url = val_str,
                         "apiKey" => ch.api_key = val_str,
                         "model" => ch.model = val_str,
-                        "maxTokens" => ch.max_tokens = val_raw.parse::<u32>().unwrap_or(0),
+                        "maxContextTokens" => {
+                            ch.max_context_tokens = val_raw.parse::<u32>().unwrap_or(0)
+                        }
                         "enabled" => ch.enabled = val_raw == "true",
                         "priority" => ch.priority = val_raw.parse::<i32>().unwrap_or(1),
                         _ => {}
@@ -426,4 +431,27 @@ fn parse_channels(lines: &[String]) -> Vec<ChannelConfig> {
     }
 
     channels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_channels;
+
+    #[test]
+    fn parses_channel_context_window() {
+        let lines = [
+            "channels = {",
+            "  {",
+            "    name = \"qwen\",",
+            "    maxContextTokens = 65536,",
+            "  },",
+            "}",
+        ]
+        .map(str::to_string);
+
+        let channels = parse_channels(&lines);
+
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].max_context_tokens, 65_536);
+    }
 }
