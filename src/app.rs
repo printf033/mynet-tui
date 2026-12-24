@@ -152,6 +152,7 @@ pub struct ChannelForm {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub max_tokens: String,
     pub enabled: bool,
     pub priority: String,
 }
@@ -166,6 +167,7 @@ impl ChannelForm {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
             model: "gpt-4o".to_string(),
+            max_tokens: "0".to_string(),
             enabled: true,
             priority: "1".to_string(),
         }
@@ -180,6 +182,7 @@ impl ChannelForm {
             base_url: ch.base_url.clone(),
             api_key: ch.api_key.clone(),
             model: ch.model.clone(),
+            max_tokens: ch.max_tokens.to_string(),
             enabled: ch.enabled,
             priority: ch.priority.to_string(),
         }
@@ -208,6 +211,7 @@ impl ChannelForm {
             base_url: self.base_url.trim().to_string(),
             api_key: self.api_key.trim().to_string(),
             model: self.model.trim().to_string(),
+            max_tokens: self.max_tokens.trim().parse::<u32>().unwrap_or(0),
             enabled: self.enabled,
             priority: self.priority.trim().parse::<i32>().unwrap_or(1),
         }
