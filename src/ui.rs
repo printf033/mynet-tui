@@ -250,7 +250,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             Constraint::Length(3), // Header
             Constraint::Min(5),    // Transcript
             Constraint::Length(4), // Composer
-            Constraint::Length(1), // Footer hints
         ])
         .split(area);
 
@@ -259,7 +258,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         ViewMode::Chat => {
             render_transcript(frame, app, chunks[1]);
             render_composer(frame, app, chunks[2]);
-            render_footer(frame, app, chunks[3]);
             render_command_popup(frame, app, chunks[2]);
         }
         ViewMode::Network => {
@@ -270,7 +268,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 chunks[1].height + chunks[2].height,
             );
             render_network(frame, app, net_area);
-            render_footer(frame, app, chunks[3]);
         }
         ViewMode::Config => {
             let cfg_area = Rect::new(
@@ -280,7 +277,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 chunks[1].height + chunks[2].height,
             );
             render_config(frame, app, cfg_area);
-            render_footer(frame, app, chunks[3]);
         }
         ViewMode::Channels => {
             let ch_area = Rect::new(
@@ -290,7 +286,6 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 chunks[1].height + chunks[2].height,
             );
             render_channels(frame, app, ch_area);
-            render_footer(frame, app, chunks[3]);
         }
         ViewMode::Sessions => {
             let sessions_area = Rect::new(
@@ -300,29 +295,43 @@ pub fn render(frame: &mut Frame, app: &mut App) {
                 chunks[1].height + chunks[2].height,
             );
             render_sessions(frame, app, sessions_area);
-            render_footer(frame, app, chunks[3]);
         }
     }
 }
 
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
-    let status = if app.streaming {
+    let status = if !app.net.online {
+        Span::styled(
+            format!(" ⚠ 内核未连接 ({}) ", app.clash_url),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )
+    } else if app.streaming {
         let sp = SPINNER[app.spinner_tick % SPINNER.len()];
         let elapsed = app
             .streaming_started_at
             .map(|started| started.elapsed())
             .unwrap_or_default();
-        let connection = app.request_status.as_deref().unwrap_or("Connecting");
+        let request_status = app
+            .request_status
+            .as_deref()
+            .filter(|status| !status.starts_with("Connecting") && !status.starts_with("Connected"));
+        let detail = request_status
+            .map(|status| format!(" · {status}"))
+            .unwrap_or_default();
         Span::styled(
             format!(
-                " {sp} Working {} · {connection} ",
+                " {sp} Working {}{detail} ",
                 crate::client::format_elapsed(elapsed)
             ),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )
-    } else if let Some(request_status) = app.request_status.as_deref() {
+    } else if let Some(request_status) = app
+        .request_status
+        .as_deref()
+        .filter(|status| !status.starts_with("Connecting") && !status.starts_with("Connected"))
+    {
         let color = if request_status.starts_with("Failed") {
             Color::Red
         } else {
@@ -1608,31 +1617,6 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(status, rows[1]);
 }
 
-fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
-    let chat_hints = if app.view_mode == ViewMode::Chat {
-        " │ Ctrl+C cancel │ F2/Ctrl+Shift+C copy"
-    } else {
-        ""
-    };
-    if !app.net.online {
-        let text = format!(
-            " ⚠ 内核未连接 ({}) │ PgUp/PgDn scroll{}",
-            app.clash_url, chat_hints
-        );
-        let footer = Paragraph::new(Span::styled(
-            text,
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ));
-        frame.render_widget(footer, area);
-    } else {
-        let text = format!(
-            " API: {} │ PgUp/PgDn scroll{}",
-            app.clash_url, chat_hints
-        );
-        let footer = Paragraph::new(Span::styled(text, Style::default().fg(Color::DarkGray)));
-        frame.render_widget(footer, area);
-    }
-}
 
 fn render_command_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
     let matches = app.matching_commands();
@@ -1877,6 +1861,45 @@ mod tests {
         assert_eq!(context_percent(0, None), "--% ");
         assert_eq!(context_percent(50_000, Some(100_000)), " 50% ");
         assert_eq!(context_percent(150_000, Some(100_000)), "100% ");
+    }
+
+    #[test]
+    fn kernel_status_appears_in_header_and_hides_connected_state() {
+        let mut app = App::new(
+            String::new(),
+            String::new(),
+            "http://127.0.0.1:4221".into(),
+        );
+        let area = Rect::new(0, 0, 240, 3);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+
+        app.net.online = false;
+        terminal
+            .draw(|frame| render_header(frame, &app, area))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let header = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| buffer[(x, y)].symbol()))
+            .collect::<String>();
+        assert!(header.contains("tokens:"));
+        assert!(header.contains("http://127.0.0.1:4221"));
+        assert!((0..area.height).any(|y| {
+            (0..area.width).any(|x| {
+                let cell = &buffer[(x, y)];
+                cell.symbol() == "⚠" && cell.fg == Color::Red
+            })
+        }));
+
+        app.net.online = true;
+        app.request_status = Some("Connected · local".into());
+        terminal
+            .draw(|frame| render_header(frame, &app, area))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let header = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| buffer[(x, y)].symbol()))
+            .collect::<String>();
+        assert!(!header.contains("Connected · local"));
     }
 
     #[test]

@@ -845,12 +845,14 @@ impl App {
         } else {
             (head, anchor)
         };
-        let rows = self
-            .transcript_selection_cells
-            .get(start.row as usize..=end.row as usize)?
-            .iter()
-            .cloned()
-            .collect::<Option<Vec<_>>>()?;
+        let rows: Vec<Vec<String>> = (start.row as usize..=end.row as usize)
+            .map(|idx| {
+                self.transcript_selection_cells
+                    .get(idx)
+                    .and_then(|row| row.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
         selected_text_from_cells(
             &rows,
             Some((
