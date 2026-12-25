@@ -201,6 +201,7 @@ async fn run_loop(
     let mut spinner_tick = tokio::time::interval(Duration::from_millis(200));
     let mut next_redraw = tokio::time::Instant::now();
     let mut native_clipboard = NativeClipboard::new();
+    let mut active_stream: Option<tokio::task::JoinHandle<()>> = None;
 
     loop {
         let now = tokio::time::Instant::now();
@@ -262,6 +263,8 @@ async fn run_loop(
                         {
                             if app.composer_selection_anchor.is_some() {
                                 app.update_composer_selection(pos);
+                            } else if app.transcript_scrollbar_drag_grab.is_some() {
+                                app.drag_transcript_scrollbar_to(mouse.row);
                             } else if app.transcript_selection_anchor.is_some() {
                                 app.update_transcript_selection(pos);
                             } else {
@@ -270,22 +273,13 @@ async fn run_loop(
                         }
                         MouseEventKind::Up(MouseButton::Left) => {
                             app.end_transcript_scrollbar_drag();
-                            if let Some(text) = app.end_composer_selection(pos)
-                                && let Err(err) =
-                                    copy_to_clipboard(terminal, &text, &mut native_clipboard)
-                            {
-                                eprintln!("mynet-tui clipboard: failed: {err}");
-                            }
+                            app.end_composer_selection(pos);
                             let (selected_text, click) = app.end_transcript_selection(pos);
+                            if let Some(text) = selected_text.as_deref() {
+                                app.request_status = Some(format!("Selected {} bytes", text.len()));
+                            }
                             if let Some(position) = click {
                                 app.toggle_tool_output_at(position);
-                            }
-                            if let Some(text) = selected_text {
-                                if let Err(err) =
-                                    copy_to_clipboard(terminal, &text, &mut native_clipboard)
-                                {
-                                    eprintln!("mynet-tui clipboard: failed: {err}");
-                                }
                             }
                         }
                         MouseEventKind::ScrollUp => {
@@ -325,7 +319,47 @@ async fn run_loop(
                     }
                 } else if let Event::Key(key) = te && key.kind == KeyEventKind::Press {
                     app.clear_composer_selection();
-                    handle_key(&mut app, key, &client, &ev_tx, &actor, &run_ids).await;
+                    if app.view_mode == ViewMode::Chat
+                        && (key.code == KeyCode::F(2)
+                            || key.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                                && matches!(key.code, KeyCode::Char('c' | 'C')))
+                    {
+                        if let Some(text) = app.transcript_selected_text.as_deref() {
+                            let byte_count = text.len();
+                            match copy_to_clipboard(terminal, text, &mut native_clipboard) {
+                                Ok(()) => {
+                                    app.request_status = Some(format!("Copied {byte_count} bytes"));
+                                }
+                                Err(err) => {
+                                    app.request_status = Some(format!("Failed to copy: {err}"));
+                                }
+                            }
+                        } else {
+                            app.request_status =
+                                Some("No transcript selection to copy".into());
+                        }
+                    } else if app.view_mode == ViewMode::Chat
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('c')
+                    {
+                        if app.streaming {
+                            if let Some(task) = active_stream.take() {
+                                task.abort();
+                            }
+                            let _ = ev_tx.send(ClientEvent::StreamCancelled);
+                        }
+                    } else {
+                        handle_key(
+                            &mut app,
+                            key,
+                            &client,
+                            &ev_tx,
+                            &actor,
+                            &run_ids,
+                            &mut active_stream,
+                        )
+                        .await;
+                    }
                     if let Some(snap) = app.take_persist_snapshot() {
                         actor.save_async(snap);
                     }
@@ -396,11 +430,8 @@ async fn load_session_by_id(app: &mut App, actor: &PersistenceActor, id: &str) {
 
 /// Mirrors Codewhale's clipboard.rs fallback chain for copy:
 /// tmux `load-buffer -w -` (works with tmux's default `allow-passthrough off`),
-/// then Wayland `wl-copy` on Linux, then the native clipboard via arboard
-/// (X11/Wayland — this is the level Codewhale relies on; OSC 52 alone is
-/// dropped by many terminals), then OSC 52 with a 100 KiB cap. SSH sessions
-/// without forwarded X11 target the terminal client rather than the remote host.
-const OSC52_MAX_BYTES: usize = 100 * 1024;
+/// then Wayland `wl-copy`, native arboard (X11/Wayland), xclip, and finally
+/// OSC 52. SSH sessions without forwarded X11 target the terminal client.
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct NativeClipboard {
@@ -485,7 +516,10 @@ fn copy_to_clipboard(
     if in_tmux && write_text_to_child("tmux", &["load-buffer", "-w", "-"], text).is_ok() {
         return Ok(());
     }
-    if cfg!(target_os = "linux") && write_text_to_child("wl-copy", &[], text).is_ok() {
+    if cfg!(target_os = "linux")
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        && write_text_to_child("wl-copy", &["--type", "text/plain;charset=utf-8"], text).is_ok()
+    {
         return Ok(());
     }
     if native_clipboard.set_text(text).is_ok() {
@@ -523,12 +557,6 @@ fn write_osc52(
 }
 
 fn osc52_sequence(text: &str) -> io::Result<String> {
-    if text.len() > OSC52_MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "selection is too large for OSC 52 clipboard fallback",
-        ));
-    }
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
     Ok(format!("\x1b]52;c;{encoded}\x07"))
 }
@@ -577,29 +605,19 @@ fn write_text_to_child(program: &str, args: &[&str], text: &str) -> io::Result<(
             return Err(err);
         }
     }
-    // Bounded exit wait: a hung helper must not block the event loop.
-    let deadline = std::time::Instant::now() + CLIPBOARD_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                return Err(io::Error::other(format!("{program} exited with {status}")));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                stop_child(&mut child);
-                return Err(io::Error::other(format!(
-                    "failed to wait for {program}: {err}"
-                )));
-            }
-        }
-        if std::time::Instant::now() >= deadline {
+    // Clipboard owners such as wl-copy stay alive to serve later paste
+    // requests. Treat a fully-written pipe as success instead of killing
+    // the owner merely because it has not exited.
+    match child.try_wait() {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(io::Error::other(format!("{program} exited with {status}"))),
+        Ok(None) => Ok(()),
+        Err(err) => {
             stop_child(&mut child);
-            return Err(io::Error::other(format!(
-                "{program} timed out after {CLIPBOARD_TIMEOUT:?}"
-            )));
+            Err(io::Error::other(format!(
+                "failed to wait for {program}: {err}"
+            )))
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -615,6 +633,7 @@ async fn handle_key(
     ev_tx: &mpsc::UnboundedSender<ClientEvent>,
     actor: &PersistenceActor,
     run_ids: &RunIdRegistry,
+    active_stream: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
     if app.view_mode == ViewMode::Sessions {
         handle_sessions_key(app, key, actor).await;
@@ -1109,9 +1128,9 @@ async fn handle_key(
             let msgs = app.messages.clone();
             let tx = ev_tx.clone();
             let run_ids = Arc::clone(run_ids);
-            tokio::spawn(async move {
+            *active_stream = Some(tokio::spawn(async move {
                 c.stream_chat(model, msgs, tx, run_ids).await;
-            });
+            }));
         }
         KeyCode::Backspace => app.backspace(),
         KeyCode::Left => app.move_left(),
@@ -1528,8 +1547,7 @@ async fn handle_slash(
 
 #[cfg(test)]
 mod tests {
-    use super::{OSC52_MAX_BYTES, osc52_sequence, terminal_client_only_for};
-    use std::io;
+    use super::{osc52_sequence, terminal_client_only_for, write_text_to_child};
 
     #[test]
     fn ssh_copy_targets_terminal_unless_x11_is_forwarded() {
@@ -1540,16 +1558,16 @@ mod tests {
         assert!(!terminal_client_only_for(true, Some("127.0.0.1:10.0")));
     }
     #[test]
-    fn osc52_copy_encodes_text_and_enforces_size_limit() {
+    fn osc52_copy_encodes_large_selections() {
         assert_eq!(
             osc52_sequence("hello").unwrap(),
             "\x1b]52;c;aGVsbG8=\x07"
         );
-        assert_eq!(
-            osc52_sequence(&"x".repeat(OSC52_MAX_BYTES + 1))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert!(osc52_sequence(&"x".repeat(8 * 1024 * 1024)).is_ok());
+    }
+
+    #[test]
+    fn clipboard_helper_accepts_large_payloads_without_waiting_for_owner_exit() {
+        write_text_to_child("cat", &[], &"x".repeat(1024 * 1024)).unwrap();
     }
 }

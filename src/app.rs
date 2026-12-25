@@ -389,6 +389,8 @@ pub struct App {
     pub transcript_scrollbar_drag_grab: Option<u16>,
     pub transcript_text_rect: ratatui::layout::Rect,
     pub transcript_visible_cells: Vec<Vec<String>>,
+    pub transcript_selection_cells: Vec<Option<Vec<String>>>,
+    pub transcript_selected_text: Option<String>,
     pub transcript_selection: Option<(TranscriptPoint, TranscriptPoint)>,
     pub transcript_selection_anchor: Option<TranscriptPoint>,
     pub transcript_selection_dragged: bool,
@@ -483,6 +485,8 @@ impl App {
             transcript_scrollbar_drag_grab: None,
             transcript_text_rect: ratatui::layout::Rect::default(),
             transcript_visible_cells: Vec::new(),
+            transcript_selection_cells: Vec::new(),
+            transcript_selected_text: None,
             transcript_selection: None,
             transcript_selection_anchor: None,
             transcript_selection_dragged: false,
@@ -641,8 +645,12 @@ impl App {
     }
 
     pub fn scroll_transcript_up(&mut self, amount: u16) {
-        self.clear_transcript_selection();
         self.auto_scroll = false;
+        let amount = if self.transcript_selection_anchor.is_some() {
+            amount.min(self.transcript_text_rect.height.saturating_sub(1).max(1))
+        } else {
+            amount
+        };
         self.scroll_offset = self
             .scroll_offset
             .min(self.transcript_max_scroll)
@@ -650,7 +658,11 @@ impl App {
     }
 
     pub fn scroll_transcript_down(&mut self, amount: u16) {
-        self.clear_transcript_selection();
+        let amount = if self.transcript_selection_anchor.is_some() {
+            amount.min(self.transcript_text_rect.height.saturating_sub(1).max(1))
+        } else {
+            amount
+        };
         self.scroll_offset = self
             .scroll_offset
             .saturating_add(amount)
@@ -659,7 +671,6 @@ impl App {
     }
 
     pub fn jump_to_transcript_bottom(&mut self) {
-        self.clear_transcript_selection();
         self.scroll_offset = self.transcript_max_scroll;
         self.auto_scroll = true;
     }
@@ -692,7 +703,6 @@ impl App {
     }
 
     pub fn begin_transcript_scrollbar_drag(&mut self, row: u16) {
-        self.clear_transcript_selection();
         let track = self.transcript_scrollbar_rect;
         let (thumb, travel) = self.scrollbar_thumb_metrics();
         if track.height == 0 || travel == 0 || self.transcript_max_scroll == 0 {
@@ -731,9 +741,24 @@ impl App {
 
     fn clear_transcript_selection(&mut self) {
         self.transcript_selection = None;
+        self.transcript_selected_text = None;
         self.transcript_selection_anchor = None;
         self.transcript_selection_dragged = false;
         self.transcript_pending_click = None;
+        self.transcript_selection_cells.clear();
+    }
+
+    pub fn cache_visible_transcript_rows(&mut self) {
+        if self.transcript_selection_anchor.is_none() {
+            return;
+        }
+        let start = usize::from(self.scroll_offset);
+        for (row, cells) in self.transcript_visible_cells.iter().enumerate() {
+            let index = start + row;
+            self.transcript_selection_cells
+                .resize_with(index + 1, || None);
+            self.transcript_selection_cells[index] = Some(cells.clone());
+        }
     }
 
     fn transcript_point(&self, position: ratatui::layout::Position) -> Option<TranscriptPoint> {
@@ -742,10 +767,12 @@ impl App {
             return None;
         }
         Some(TranscriptPoint {
-            row: position
-                .y
-                .saturating_sub(rect.y)
-                .min(rect.height.saturating_sub(1)),
+            row: self.scroll_offset.saturating_add(
+                position
+                    .y
+                    .saturating_sub(rect.y)
+                    .min(rect.height.saturating_sub(1)),
+            ),
             column: position
                 .x
                 .saturating_sub(rect.x)
@@ -790,6 +817,7 @@ impl App {
         if self.transcript_selection_anchor.is_none() {
             return (None, None);
         }
+        self.cache_visible_transcript_rows();
         self.update_transcript_selection(position);
         let click = if self.transcript_selection_dragged {
             None
@@ -802,6 +830,8 @@ impl App {
             self.transcript_selection = None;
             None
         };
+        self.transcript_selected_text = selected_text.clone();
+        self.transcript_selection_cells.clear();
         self.transcript_selection_anchor = None;
         self.transcript_pending_click = None;
         self.transcript_selection_dragged = false;
@@ -809,7 +839,31 @@ impl App {
     }
 
     fn selected_transcript_text(&self) -> Option<String> {
-        selected_text_from_cells(&self.transcript_visible_cells, self.transcript_selection)
+        let (anchor, head) = self.transcript_selection?;
+        let (start, end) = if (anchor.row, anchor.column) <= (head.row, head.column) {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        };
+        let rows = self
+            .transcript_selection_cells
+            .get(start.row as usize..=end.row as usize)?
+            .iter()
+            .cloned()
+            .collect::<Option<Vec<_>>>()?;
+        selected_text_from_cells(
+            &rows,
+            Some((
+                TranscriptPoint {
+                    row: 0,
+                    column: start.column,
+                },
+                TranscriptPoint {
+                    row: end.row.saturating_sub(start.row),
+                    column: end.column,
+                },
+            )),
+        )
     }
 
     pub fn clear_composer_selection(&mut self) {
@@ -944,6 +998,7 @@ impl App {
     }
 
     pub fn reset_to_new_session(&mut self, notice: &str) {
+        self.clear_transcript_selection();
         self.session_meta = SessionMeta::new(
             generate_session_id(),
             self.workspace.clone(),
@@ -957,6 +1012,7 @@ impl App {
         self.context_tokens = 0;
         self.streaming = false;
         self.streaming_started_at = None;
+        self.request_status = None;
         self.scroll_offset = 0;
         self.auto_scroll = true;
         self.transcript
@@ -964,6 +1020,7 @@ impl App {
     }
 
     pub fn apply_loaded_session(&mut self, saved: SavedSession, notice_suffix: Option<&str>) {
+        self.clear_transcript_selection();
         let saved_model = saved.meta.model.clone();
         let title = saved.meta.title.clone();
         let id = saved.meta.id.clone();
@@ -991,6 +1048,7 @@ impl App {
         self.session_dirty = false;
         self.streaming = false;
         self.streaming_started_at = None;
+        self.request_status = None;
         self.scroll_offset = 0;
         self.auto_scroll = true;
         if self.model.is_empty() && !saved_model.is_empty() {
@@ -1064,10 +1122,14 @@ impl App {
             ClientEvent::RequestStatus(status) => {
                 self.request_status = Some(status);
             }
-            ClientEvent::StreamDone => {
+            event @ (ClientEvent::StreamDone | ClientEvent::StreamCancelled) => {
+                let cancelled = matches!(event, ClientEvent::StreamCancelled);
                 self.streaming = false;
                 self.streaming_started_at = None;
                 self.turn_has_context_update = false;
+                if cancelled {
+                    self.request_status = Some("Cancelled".into());
+                }
                 if let Some(TranscriptItem::Assistant {
                     reasoning,
                     content,
@@ -1323,6 +1385,38 @@ mod tests {
     }
 
     #[test]
+    fn transcript_drag_selection_survives_page_scroll() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript_text_rect = ratatui::layout::Rect::new(10, 5, 3, 2);
+        app.transcript_max_scroll = 4;
+        app.transcript_visible_cells = ["abc", "def"]
+            .map(|line| line.chars().map(|c| c.to_string()).collect())
+            .to_vec();
+
+        assert!(app.begin_transcript_selection(ratatui::layout::Position::new(10, 5)));
+        app.cache_visible_transcript_rows();
+
+        app.scroll_transcript_down(5);
+        app.transcript_visible_cells = ["def", "ghi"]
+            .map(|line| line.chars().map(|c| c.to_string()).collect())
+            .to_vec();
+        app.cache_visible_transcript_rows();
+        app.scroll_transcript_down(5);
+        app.transcript_visible_cells = ["ghi", "jkl"]
+            .map(|line| line.chars().map(|c| c.to_string()).collect())
+            .to_vec();
+        app.cache_visible_transcript_rows();
+
+        let (selected, click) =
+            app.end_transcript_selection(ratatui::layout::Position::new(12, 6));
+        assert_eq!(selected.as_deref(), Some("abc\ndef\nghi\njkl"));
+        assert_eq!(click, None);
+        let selection = app.transcript_selection;
+        app.scroll_transcript_up(1);
+        assert_eq!(app.transcript_selection, selection);
+    }
+
+    #[test]
     fn transcript_click_is_deferred_for_existing_click_actions() {
         let mut app = App::new(String::new(), String::new(), String::new());
         app.transcript_text_rect = ratatui::layout::Rect::new(10, 5, 6, 2);
@@ -1398,6 +1492,19 @@ mod tests {
         assert_eq!(app.messages.len(), 2);
         assert!(app.session_has_content);
         assert!(!app.session_dirty);
+    }
+
+    #[test]
+    fn cancelled_stream_stops_and_persists_partial_response() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.record_user_message("hello".into());
+        app.handle_client_event(ClientEvent::TextDelta("partial".into()));
+        app.handle_client_event(ClientEvent::StreamCancelled);
+
+        assert!(!app.streaming);
+        assert_eq!(app.request_status.as_deref(), Some("Cancelled"));
+        assert_eq!(app.messages.last().unwrap().content, "partial");
+        assert!(app.session_dirty);
     }
 
     #[test]

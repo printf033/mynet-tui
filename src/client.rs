@@ -191,6 +191,7 @@ pub enum ClientEvent {
     ContextWindowUpdated(u64),
     RequestStatus(String),
     StreamDone,
+    StreamCancelled,
     StreamError(String),
     KernelEvents(u64, Vec<KernelEvent>),
     AgentsUpdated(AgentsSnapshot),

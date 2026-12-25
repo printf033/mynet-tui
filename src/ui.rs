@@ -792,12 +792,9 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut visual_line_count = 0usize;
     for line in &lines {
         visual_offsets.push(visual_line_count);
-        let line_width = line
-            .spans
-            .iter()
-            .map(|span| unicode_width::UnicodeWidthStr::width(span.content.as_ref()))
-            .sum::<usize>();
-        visual_line_count += line_width.max(1).div_ceil(inner_width as usize);
+        visual_line_count += Paragraph::new(line.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(inner_width);
     }
     visual_offsets.push(visual_line_count);
     let para = Paragraph::new(lines)
@@ -862,6 +859,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
             cells
         })
         .collect();
+    app.cache_visible_transcript_rows();
     if area.width >= 4 && inner_height > 0 {
         let scrollbar_area = Rect::new(area.x + area.width - 2, area.y + 1, 1, inner_height);
         app.transcript_scrollbar_rect = scrollbar_area;
@@ -914,10 +912,12 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             (head, anchor)
         };
-        for row in start.row..=end.row {
-            if row >= inner_height {
-                continue;
-            }
+        let visible_start = scroll;
+        let visible_end = scroll.saturating_add(inner_height.saturating_sub(1));
+        let selection_start = start.row.max(visible_start);
+        let selection_end = end.row.min(visible_end);
+        for row in selection_start..=selection_end {
+            let visible_row = row.saturating_sub(scroll);
             let (from, to) = if start.row == end.row {
                 (start.column, end.column)
             } else if row == start.row {
@@ -930,7 +930,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
             for column in from..=to.min(inner_width.saturating_sub(1)) {
                 let position = ratatui::layout::Position::new(
                     app.transcript_text_rect.x + column,
-                    app.transcript_text_rect.y + row,
+                    app.transcript_text_rect.y + visible_row,
                 );
                 if !app.transcript_bottom_button_rect.contains(position) {
                     frame.buffer_mut()[(position.x, position.y)].set_bg(Color::Blue);
@@ -1609,10 +1609,15 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
+    let chat_hints = if app.view_mode == ViewMode::Chat {
+        " │ Ctrl+C cancel │ F2/Ctrl+Shift+C copy"
+    } else {
+        ""
+    };
     if !app.net.online {
         let text = format!(
-            " ⚠ 内核未连接 ({}) │ PgUp/PgDn scroll",
-            app.clash_url,
+            " ⚠ 内核未连接 ({}) │ PgUp/PgDn scroll{}",
+            app.clash_url, chat_hints
         );
         let footer = Paragraph::new(Span::styled(
             text,
@@ -1621,8 +1626,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(footer, area);
     } else {
         let text = format!(
-            " API: {} │ PgUp/PgDn scroll",
-            app.clash_url,
+            " API: {} │ PgUp/PgDn scroll{}",
+            app.clash_url, chat_hints
         );
         let footer = Paragraph::new(Span::styled(text, Style::default().fg(Color::DarkGray)));
         frame.render_widget(footer, area);
@@ -1995,6 +2000,107 @@ mod tests {
         app.drag_transcript_scrollbar_to(track_top);
         assert_eq!(app.scroll_offset, 0);
         app.end_transcript_scrollbar_drag();
+    }
+
+    #[test]
+    fn transcript_auto_scroll_shows_latest_wrapped_message() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript = (0..8)
+            .map(|index| {
+                TranscriptItem::System(format!(
+                    "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk latest{index}"
+                ))
+            })
+            .collect();
+
+        let area = Rect::new(0, 0, 20, 8);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let visible_text = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| buffer[(x, y)].symbol()))
+            .collect::<String>();
+        assert!(visible_text.contains("latest7"));
+    }
+
+    #[test]
+    fn transcript_selection_spans_scrolled_pages() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript = (0..20)
+            .map(|index| TranscriptItem::System(format!("message {index}")))
+            .collect();
+        app.auto_scroll = false;
+
+        let area = Rect::new(0, 0, 30, 8);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+        let text_rect = app.transcript_text_rect;
+        let start = ratatui::layout::Position::new(text_rect.x, text_rect.y);
+        assert!(app.begin_transcript_selection(start));
+        app.update_transcript_selection(start);
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+
+        app.scroll_transcript_down(3);
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+        let end = ratatui::layout::Position::new(text_rect.x + 20, text_rect.y + 5);
+        app.update_transcript_selection(end);
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+        let (selected, click) = app.end_transcript_selection(end);
+
+        let selected = selected.expect("cross-page selection should produce copied text");
+        assert!(selected.contains("message 0"));
+        assert!(selected.contains("message 4"));
+        assert_eq!(app.transcript_selected_text.as_deref(), Some(selected.as_str()));
+        assert_eq!(click, None);
+    }
+
+    #[test]
+    fn transcript_selection_keeps_full_text_across_many_pages() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript = (0..300)
+            .map(|index| TranscriptItem::System(format!("line-{index:03} {}", "x".repeat(20))))
+            .collect();
+        app.auto_scroll = false;
+
+        let area = Rect::new(0, 0, 40, 12);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+        let text_rect = app.transcript_text_rect;
+        let start = ratatui::layout::Position::new(text_rect.x, text_rect.y);
+        assert!(app.begin_transcript_selection(start));
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+
+        let mut end = start;
+        while app.scroll_offset < app.transcript_max_scroll {
+            app.scroll_transcript_down(5);
+            terminal
+                .draw(|frame| render_transcript(frame, &mut app, area))
+                .unwrap();
+            end = ratatui::layout::Position::new(
+                text_rect.x + text_rect.width - 1,
+                text_rect.y + text_rect.height - 1,
+            );
+        }
+        let (selected, _) = app.end_transcript_selection(end);
+        let selected = selected.expect("full transcript selection should be available");
+        assert!(selected.len() > 8 * 1024);
+        assert!(selected.contains("line-000"));
+        assert!(selected.contains("line-299"));
     }
 
     #[test]
