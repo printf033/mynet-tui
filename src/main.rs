@@ -59,6 +59,30 @@ struct Cli {
     fresh: bool,
 }
 
+#[cfg(not(target_os = "android"))]
+fn copy_to_clipboard(text: String) -> Result<(), String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(text))
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(target_os = "android")]
+fn copy_to_clipboard(_text: String) -> Result<(), String> {
+    Err("System clipboard is unavailable; use Termux's terminal selection".into())
+}
+
+#[cfg(not(target_os = "android"))]
+fn paste_from_clipboard() -> Result<String, String> {
+    arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.get_text())
+        .map_err(|err| err.to_string())
+}
+
+#[cfg(target_os = "android")]
+fn paste_from_clipboard() -> Result<String, String> {
+    Err("Use Termux's terminal paste action instead".into())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -337,9 +361,7 @@ async fn run_loop(
                         app.clear_composer_selection();
                         if let Some(text) = app.transcript_selected_text.clone() {
                             let byte_count = text.len();
-                            app.request_status = match arboard::Clipboard::new()
-                                .and_then(|mut clipboard| clipboard.set_text(text))
-                            {
+                            app.request_status = match copy_to_clipboard(text) {
                                 Ok(()) => Some(format!("Copied {byte_count} bytes")),
                                 Err(err) => Some(format!("Failed to copy: {err}")),
                             };
@@ -350,15 +372,14 @@ async fn run_loop(
                         && plain_ctrl
                         && matches!(key.code, KeyCode::Char('v' | 'V'))
                     {
-                        app.request_status =
-                            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-                                Ok(text) => {
-                                    let byte_count = text.len();
-                                    app.insert_text(&text);
-                                    Some(format!("Pasted {byte_count} bytes"))
-                                }
-                                Err(err) => Some(format!("Failed to paste: {err}")),
-                            };
+                        app.request_status = match paste_from_clipboard() {
+                            Ok(text) => {
+                                let byte_count = text.len();
+                                app.insert_text(&text);
+                                Some(format!("Pasted {byte_count} bytes"))
+                            }
+                            Err(err) => Some(format!("Failed to paste: {err}")),
+                        };
                     } else {
                         app.clear_composer_selection();
                         handle_key(
