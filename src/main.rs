@@ -968,8 +968,7 @@ async fn handle_key(
         KeyCode::PageUp => app.scroll_transcript_up(5),
         KeyCode::PageDown => app.scroll_transcript_down(5),
         KeyCode::Home => {
-            app.auto_scroll = false;
-            app.scroll_offset = 0;
+            app.scroll_transcript_up(u16::MAX);
         }
         KeyCode::End => app.jump_to_transcript_bottom(),
         KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::ALT) => {

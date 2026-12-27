@@ -87,10 +87,14 @@ fn tool_family_for_name(name: &str) -> ToolFamily {
     if matches!(n.as_str(), "read" | "view" | "webfetch" | "web_fetch") || n.contains("read") {
         return ToolFamily::Read;
     }
-    if matches!(n.as_str(), "write" | "edit" | "patch") || n.contains("write") || n.contains("edit") {
+    if matches!(n.as_str(), "write" | "edit" | "patch") || n.contains("write") || n.contains("edit")
+    {
         return ToolFamily::Patch;
     }
-    if matches!(n.as_str(), "bash" | "shell" | "exec" | "run") || n.contains("bash") || n.contains("exec") {
+    if matches!(n.as_str(), "bash" | "shell" | "exec" | "run")
+        || n.contains("bash")
+        || n.contains("exec")
+    {
         return ToolFamily::Run;
     }
     if matches!(n.as_str(), "grep" | "glob" | "ls" | "find" | "search")
@@ -108,12 +112,12 @@ fn tool_family_for_name(name: &str) -> ToolFamily {
 
 fn family_glyph(family: ToolFamily) -> &'static str {
     match family {
-        ToolFamily::Read => "\u{25B7}",          // ▷
-        ToolFamily::Patch => "\u{25C6}",         // ◆
-        ToolFamily::Run => "\u{25B6}",           // ▶
-        ToolFamily::Find => "\u{2315}",          // ⌕
-        ToolFamily::Think => "\u{2026}",         // …
-        ToolFamily::Generic => "\u{2022}",       // •
+        ToolFamily::Read => "\u{25B7}",    // ▷
+        ToolFamily::Patch => "\u{25C6}",   // ◆
+        ToolFamily::Run => "\u{25B6}",     // ▶
+        ToolFamily::Find => "\u{2315}",    // ⌕
+        ToolFamily::Think => "\u{2026}",   // …
+        ToolFamily::Generic => "\u{2022}", // •
     }
 }
 
@@ -228,7 +232,11 @@ fn card_kv_detail(
         while start < chars.len() || start == 0 && chars.is_empty() {
             let end = (start + value_width).min(chars.len());
             let text: String = chars[start..end].iter().collect();
-            let p = if start == 0 { first_prefix.clone() } else { String::new() };
+            let p = if start == 0 {
+                first_prefix.clone()
+            } else {
+                String::new()
+            };
             out.push(Line::from(vec![
                 Span::styled(p, Style::default().fg(Color::DarkGray)),
                 Span::styled(text, Style::default().fg(value_color)),
@@ -431,13 +439,24 @@ fn parse_inline_markdown(line: &str, base_style: Style) -> Vec<Span<'static>> {
             spans.push(Span::styled(after[..end].to_string(), style));
             rest = &after[end + marker.len()..];
         } else {
-            // Streaming text may end in the middle of a markdown token.
-            // Keep the text visible without leaking an unmatched delimiter.
-            spans.push(Span::styled(after.to_string(), base_style));
+            spans.push(Span::styled(rest[pos..].to_string(), base_style));
             rest = "";
         }
     }
     spans
+}
+
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut safe = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\t' => safe.push(' '),
+            '\n' | '\r' => safe.push('↵'),
+            ch if ch.is_control() => safe.push('\u{fffd}'),
+            ch => safe.push(ch),
+        }
+    }
+    safe
 }
 
 /// Split a logical line at display-width boundaries and give every visual
@@ -504,7 +523,11 @@ fn render_markdown_lines(content: &str) -> Vec<Line<'static>> {
             out.push(Line::raw(""));
             continue;
         }
-        if trimmed.starts_with("---") || trimmed.starts_with("***") || trimmed.starts_with("___") {
+        let rule: Vec<char> = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if rule.len() >= 3
+            && matches!(rule[0], '-' | '*' | '_')
+            && rule.iter().all(|ch| *ch == rule[0])
+        {
             out.push(Line::from(Span::styled(
                 "  ─────────────────────────────────────",
                 Style::default().fg(Color::DarkGray),
@@ -615,17 +638,13 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                 if !reasoning.is_empty() {
                     let label = if *reasoning_complete {
                         match reasoning_duration_secs {
-                            Some(duration) if *duration >= 1.0 => format!(
-                                "Thought for {:.1}s",
-                                duration
-                            ),
+                            Some(duration) if *duration >= 1.0 => {
+                                format!("Thought for {:.1}s", duration)
+                            }
                             _ => "Thought".to_string(),
                         }
                     } else {
-                        format!(
-                            "Thinking… {}",
-                            SPINNER[app.spinner_tick % SPINNER.len()]
-                        )
+                        format!("Thinking… {}", SPINNER[app.spinner_tick % SPINNER.len()])
                     };
                     // Codewhale thinking cell (history/thinking.rs
                     // REASONING_OPENER): the "…" header sits flush at the
@@ -731,10 +750,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                 }
                 if !head_summary.is_empty() {
                     header.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-                    header.push(Span::styled(
-                        head_summary,
-                        Style::default().fg(Color::Gray),
-                    ));
+                    header.push(Span::styled(head_summary, Style::default().fg(Color::Gray)));
                 }
                 lines.push(Line::from(header));
                 // Detail block: shell commands on a "▏ command:" row, other
@@ -776,7 +792,10 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                                 output_lines.len() - visible
                             )
                         } else {
-                            format!("... {} more lines (click to expand)", output_lines.len() - visible)
+                            format!(
+                                "... {} more lines (click to expand)",
+                                output_lines.len() - visible
+                            )
                         };
                         lines.push(Line::from(Span::styled(
                             hint,
@@ -789,11 +808,23 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
             }
             TranscriptItem::System(msg) => {
                 lines.push(Line::from(Span::styled(
-                    format!("  • {msg}"),
+                    format!("  • {}", msg.lines().next().unwrap_or_default()),
                     Style::default().fg(Color::Yellow),
                 )));
+                for line in msg.lines().skip(1) {
+                    lines.push(Line::from(Span::styled(
+                        format!("    {line}"),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
                 lines.push(Line::raw(""));
             }
+        }
+    }
+
+    for line in &mut lines {
+        for span in &mut line.spans {
+            span.content = sanitize_terminal_text(&span.content).into();
         }
     }
 
@@ -868,6 +899,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
             cells
         })
         .collect();
+    app.transcript_visible_cells_offset = scroll;
     app.cache_visible_transcript_rows();
     if area.width >= 4 && inner_height > 0 {
         let scrollbar_area = Rect::new(area.x + area.width - 2, area.y + 1, 1, inner_height);
@@ -1617,7 +1649,6 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(status, rows[1]);
 }
 
-
 fn render_command_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
     let matches = app.matching_commands();
     if matches.is_empty() {
@@ -1865,11 +1896,7 @@ mod tests {
 
     #[test]
     fn kernel_status_appears_in_header_and_hides_connected_state() {
-        let mut app = App::new(
-            String::new(),
-            String::new(),
-            "http://127.0.0.1:4221".into(),
-        );
+        let mut app = App::new(String::new(), String::new(), "http://127.0.0.1:4221".into());
         let area = Rect::new(0, 0, 240, 3);
         let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
 
@@ -1920,10 +1947,25 @@ mod tests {
     }
 
     #[test]
-    fn streaming_incomplete_bold_does_not_leak_delimiter() {
+    fn streaming_incomplete_bold_preserves_delimiter() {
         let spans = parse_inline_markdown("Still **streaming", Style::default());
         let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
-        assert_eq!(text, "Still streaming");
+        assert_eq!(text, "Still **streaming");
+    }
+
+    #[test]
+    fn unmatched_inline_markers_are_preserved() {
+        for input in [
+            "foo_bar",
+            "path/to_file",
+            "a * b",
+            "use foo_bar",
+            "open `code",
+        ] {
+            let spans = parse_inline_markdown(input, Style::default());
+            let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+            assert_eq!(text, input);
+        }
     }
 
     #[test]
@@ -1936,6 +1978,16 @@ mod tests {
         assert!(line_text(&lines[3]).contains("•"));
         assert!(line_text(&lines[4]).contains("│"));
         assert!(line_text(&lines[5]).contains("let x = 1;"));
+    }
+
+    #[test]
+    fn horizontal_rules_require_only_rule_markers() {
+        let lines = render_markdown_lines("---config\n***abc\n___file\n---\n* * *");
+        assert_eq!(line_text(&lines[0]), "  ---config");
+        assert_eq!(line_text(&lines[1]), "  ***abc");
+        assert_eq!(line_text(&lines[2]), "  ___file");
+        assert!(line_text(&lines[3]).contains("─"));
+        assert!(line_text(&lines[4]).contains("─"));
     }
 
     #[test]
@@ -2050,6 +2102,69 @@ mod tests {
     }
 
     #[test]
+    fn transcript_sanitizes_terminal_controls_from_remote_text() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript = vec![TranscriptItem::System(
+            "channel buffered too many\u{1b}[2J\r".into(),
+        )];
+
+        let area = Rect::new(0, 0, 40, 8);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .all(|cell| !cell.symbol().chars().any(char::is_control))
+        );
+        let visible_text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(visible_text.contains("channel buffered too many�[2J↵"));
+    }
+
+    #[test]
+    fn transcript_renders_ascii_and_unicode_brackets_literally() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        let punctuation = r##"#$%?'()*+,-./0123456789:;?=??@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##;
+        app.transcript = vec![TranscriptItem::Assistant {
+            reasoning: String::new(),
+            content: format!("{punctuation} ( ) [ ] {{ }} < > 〈 〉 《 》"),
+            reasoning_complete: true,
+            reasoning_duration_secs: None,
+        }];
+
+        let area = Rect::new(0, 0, 160, 8);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+
+        let visible_text = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(visible_text.contains(punctuation));
+        for bracket in [
+            "(", ")", "[", "]", "{", "}", "<", ">", "〈", "〉", "《", "》",
+        ] {
+            assert!(
+                visible_text.contains(bracket),
+                "missing {bracket:?} in {visible_text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn transcript_selection_spans_scrolled_pages() {
         let mut app = App::new(String::new(), String::new(), String::new());
         app.transcript = (0..20)
@@ -2084,7 +2199,10 @@ mod tests {
         let selected = selected.expect("cross-page selection should produce copied text");
         assert!(selected.contains("message 0"));
         assert!(selected.contains("message 4"));
-        assert_eq!(app.transcript_selected_text.as_deref(), Some(selected.as_str()));
+        assert_eq!(
+            app.transcript_selected_text.as_deref(),
+            Some(selected.as_str())
+        );
         assert_eq!(click, None);
     }
 
@@ -2124,6 +2242,43 @@ mod tests {
         assert!(selected.len() > 8 * 1024);
         assert!(selected.contains("line-000"));
         assert!(selected.contains("line-299"));
+    }
+
+    #[test]
+    fn transcript_selection_keeps_full_text_when_scrolling_up_from_bottom() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript = (0..100)
+            .map(|index| TranscriptItem::System(format!("line-{index:03} {}", "x".repeat(20))))
+            .collect();
+
+        let area = Rect::new(0, 0, 40, 12);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal
+            .draw(|frame| render_transcript(frame, &mut app, area))
+            .unwrap();
+        let text_rect = app.transcript_text_rect;
+        let start = ratatui::layout::Position::new(
+            text_rect.x + text_rect.width - 1,
+            text_rect.y + text_rect.height.saturating_sub(2),
+        );
+        assert!(app.begin_transcript_selection(start));
+
+        let mut end = start;
+        while app.scroll_offset > 0 {
+            app.scroll_transcript_up(5);
+            terminal
+                .draw(|frame| render_transcript(frame, &mut app, area))
+                .unwrap();
+            end = ratatui::layout::Position::new(text_rect.x, text_rect.y);
+        }
+        let (selected, _) = app.end_transcript_selection(end);
+        let selected = selected.expect("reverse cross-page selection should produce copied text");
+        for index in 0..100 {
+            assert!(
+                selected.contains(&format!("line-{index:03}")),
+                "missing line {index}; selected: {selected:?}"
+            );
+        }
     }
 
     #[test]

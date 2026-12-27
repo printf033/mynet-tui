@@ -44,6 +44,16 @@ fn send_request_status(
     )));
 }
 
+fn next_sse_line(buffer: &mut Vec<u8>) -> Option<String> {
+    let newline = buffer.iter().position(|byte| *byte == b'\n')?;
+    let mut line = buffer.drain(..=newline).collect::<Vec<_>>();
+    line.pop();
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Some(String::from_utf8_lossy(&line).into_owned())
+}
+
 pub fn register_descendant_run_ids(registry: &RunIdRegistry, sessions: &[AgentRunInfo]) {
     let mut ids = registry.lock().unwrap_or_else(|error| error.into_inner());
     loop {
@@ -610,7 +620,7 @@ impl MynetClient {
             }
 
             let mut stream = resp.bytes_stream();
-            let mut buf = String::new();
+            let mut buf = Vec::new();
             let mut should_retry = false;
 
             while let Some(chunk_res) = stream.next().await {
@@ -646,12 +656,9 @@ impl MynetClient {
                     );
                     reported_streaming = true;
                 }
-                buf.push_str(&String::from_utf8_lossy(&bytes));
+                buf.extend_from_slice(&bytes);
 
-                while let Some(pos) = buf.find('\n') {
-                    let line = buf[..pos].trim_end_matches('\r').to_string();
-                    buf.drain(..=pos);
-
+                while let Some(line) = next_sse_line(&mut buf) {
                     let Some(data) = line.strip_prefix("data:") else {
                         continue;
                     };
@@ -914,6 +921,21 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_secs(12)), "12s");
         assert_eq!(format_elapsed(Duration::from_secs(246)), "4m 06s");
         assert_eq!(format_elapsed(Duration::from_secs(3_726)), "1h 02m");
+    }
+
+    #[test]
+    fn sse_lines_preserve_utf8_split_across_network_chunks() {
+        let payload = "data: {\"content\":\"中文🙂\"}\r\n";
+        let mut buffer = Vec::new();
+        let mut lines = Vec::new();
+        for byte in payload.as_bytes() {
+            buffer.push(*byte);
+            while let Some(line) = next_sse_line(&mut buffer) {
+                lines.push(line);
+            }
+        }
+        assert_eq!(lines, ["data: {\"content\":\"中文🙂\"}"]);
+        assert!(buffer.is_empty());
     }
 
     #[test]

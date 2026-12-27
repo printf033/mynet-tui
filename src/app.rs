@@ -36,11 +36,7 @@ fn selected_text_from_cells(
     let mut selected = String::new();
     for (index, row) in (start.row..=end.row).enumerate() {
         let cells = cells.get(row as usize)?;
-        let from = if row == start.row {
-            start.column
-        } else {
-            0
-        } as usize;
+        let from = if row == start.row { start.column } else { 0 } as usize;
         let to = if row == end.row {
             end.column.saturating_add(1)
         } else {
@@ -248,11 +244,7 @@ impl ChannelForm {
             base_url: self.base_url.trim().to_string(),
             api_key: self.api_key.trim().to_string(),
             model: self.model.trim().to_string(),
-            max_context_tokens: self
-                .max_context_tokens
-                .trim()
-                .parse::<u32>()
-                .unwrap_or(0),
+            max_context_tokens: self.max_context_tokens.trim().parse::<u32>().unwrap_or(0),
             enabled: self.enabled,
             priority: self.priority.trim().parse::<i32>().unwrap_or(1),
         }
@@ -389,6 +381,7 @@ pub struct App {
     pub transcript_scrollbar_drag_grab: Option<u16>,
     pub transcript_text_rect: ratatui::layout::Rect,
     pub transcript_visible_cells: Vec<Vec<String>>,
+    pub transcript_visible_cells_offset: u16,
     pub transcript_selection_cells: Vec<Option<Vec<String>>>,
     pub transcript_selected_text: Option<String>,
     pub transcript_selection: Option<(TranscriptPoint, TranscriptPoint)>,
@@ -485,6 +478,7 @@ impl App {
             transcript_scrollbar_drag_grab: None,
             transcript_text_rect: ratatui::layout::Rect::default(),
             transcript_visible_cells: Vec::new(),
+            transcript_visible_cells_offset: 0,
             transcript_selection_cells: Vec::new(),
             transcript_selected_text: None,
             transcript_selection: None,
@@ -644,6 +638,7 @@ impl App {
         };
     }
 
+    // Keep selection scrolling contiguous when several wheel events precede a redraw.
     pub fn scroll_transcript_up(&mut self, amount: u16) {
         self.auto_scroll = false;
         let amount = if self.transcript_selection_anchor.is_some() {
@@ -651,10 +646,17 @@ impl App {
         } else {
             amount
         };
-        self.scroll_offset = self
+        let mut next = self
             .scroll_offset
             .min(self.transcript_max_scroll)
             .saturating_sub(amount);
+        if self.transcript_selection_anchor.is_some() {
+            if let Some((cached_start, _)) = self.cached_transcript_row_range() {
+                let overlap = usize::from(self.transcript_text_rect.height.saturating_sub(1));
+                next = next.max(cached_start.saturating_sub(overlap) as u16);
+            }
+        }
+        self.scroll_offset = next;
     }
 
     pub fn scroll_transcript_down(&mut self, amount: u16) {
@@ -663,16 +665,28 @@ impl App {
         } else {
             amount
         };
-        self.scroll_offset = self
+        let mut next = self
             .scroll_offset
             .saturating_add(amount)
             .min(self.transcript_max_scroll);
+        if self.transcript_selection_anchor.is_some() {
+            if let Some((_, cached_end)) = self.cached_transcript_row_range() {
+                next = next.min(cached_end.saturating_add(1).min(u16::MAX as usize) as u16);
+            }
+        }
+        self.scroll_offset = next;
         self.auto_scroll = self.scroll_offset == self.transcript_max_scroll;
     }
 
     pub fn jump_to_transcript_bottom(&mut self) {
-        self.scroll_offset = self.transcript_max_scroll;
-        self.auto_scroll = true;
+        let mut next = self.transcript_max_scroll;
+        if self.transcript_selection_anchor.is_some() {
+            if let Some((_, cached_end)) = self.cached_transcript_row_range() {
+                next = next.min(cached_end.saturating_add(1).min(u16::MAX as usize) as u16);
+            }
+        }
+        self.scroll_offset = next;
+        self.auto_scroll = next == self.transcript_max_scroll;
     }
 
     fn scrollbar_thumb_metrics(&self) -> (u16, u16) {
@@ -752,13 +766,40 @@ impl App {
         if self.transcript_selection_anchor.is_none() {
             return;
         }
-        let start = usize::from(self.scroll_offset);
+        let start = usize::from(self.transcript_visible_cells_offset);
         for (row, cells) in self.transcript_visible_cells.iter().enumerate() {
             let index = start + row;
-            self.transcript_selection_cells
-                .resize_with(index + 1, || None);
+            if index >= self.transcript_selection_cells.len() {
+                self.transcript_selection_cells
+                    .resize_with(index + 1, || None);
+            }
             self.transcript_selection_cells[index] = Some(cells.clone());
         }
+    }
+
+    fn cached_transcript_row_range(&self) -> Option<(usize, usize)> {
+        let viewport_start = usize::from(self.transcript_visible_cells_offset);
+        let viewport_end =
+            viewport_start.saturating_add(usize::from(self.transcript_text_rect.height));
+        let cached_rows = &self.transcript_selection_cells;
+        let probe = (viewport_start..viewport_end.min(cached_rows.len()))
+            .find(|&row| cached_rows[row].is_some())
+            .or_else(|| {
+                (viewport_start.saturating_sub(usize::from(self.transcript_text_rect.height))
+                    ..viewport_start.min(cached_rows.len()))
+                    .rev()
+                    .find(|&row| cached_rows[row].is_some())
+            })?;
+
+        let mut start = probe;
+        while start > 0 && cached_rows[start - 1].is_some() {
+            start -= 1;
+        }
+        let mut end = probe;
+        while end + 1 < cached_rows.len() && cached_rows[end + 1].is_some() {
+            end += 1;
+        }
+        Some((start, end))
     }
 
     fn transcript_point(&self, position: ratatui::layout::Position) -> Option<TranscriptPoint> {
@@ -767,7 +808,7 @@ impl App {
             return None;
         }
         Some(TranscriptPoint {
-            row: self.scroll_offset.saturating_add(
+            row: self.transcript_visible_cells_offset.saturating_add(
                 position
                     .y
                     .saturating_sub(rect.y)
@@ -792,6 +833,7 @@ impl App {
         self.transcript_selection_anchor = Some(point);
         self.transcript_selection_dragged = false;
         self.transcript_pending_click = Some(position);
+        self.cache_visible_transcript_rows();
         true
     }
 
@@ -1076,8 +1118,7 @@ impl App {
                     reasoning,
                     reasoning_complete,
                     ..
-                }) =
-                    self.transcript.last_mut()
+                }) = self.transcript.last_mut()
                 {
                     *reasoning_complete = false;
                     reasoning.push_str(&r);
@@ -1379,11 +1420,28 @@ mod tests {
 
         assert!(app.begin_transcript_selection(ratatui::layout::Position::new(10, 5)));
         app.update_transcript_selection(ratatui::layout::Position::new(14, 5));
-        let (selected, click) =
-            app.end_transcript_selection(ratatui::layout::Position::new(14, 5));
+        let (selected, click) = app.end_transcript_selection(ratatui::layout::Position::new(14, 5));
 
         assert_eq!(selected.as_deref(), Some("hello"));
         assert_eq!(click, None);
+    }
+
+    #[test]
+    fn transcript_selection_uses_displayed_page_until_redraw() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript_text_rect = ratatui::layout::Rect::new(10, 5, 3, 2);
+        app.transcript_max_scroll = 4;
+        app.transcript_visible_cells = ["abc", "def"]
+            .map(|line| line.chars().map(|c| c.to_string()).collect())
+            .to_vec();
+
+        assert!(app.begin_transcript_selection(ratatui::layout::Position::new(10, 5)));
+        app.scroll_transcript_down(2);
+        assert_eq!(app.scroll_offset, 1);
+        assert_eq!(app.transcript_visible_cells_offset, 0);
+
+        let (selected, _) = app.end_transcript_selection(ratatui::layout::Position::new(12, 6));
+        assert_eq!(selected.as_deref(), Some("abc\ndef"));
     }
 
     #[test]
@@ -1402,20 +1460,56 @@ mod tests {
         app.transcript_visible_cells = ["def", "ghi"]
             .map(|line| line.chars().map(|c| c.to_string()).collect())
             .to_vec();
+        app.transcript_visible_cells_offset = app.scroll_offset;
         app.cache_visible_transcript_rows();
         app.scroll_transcript_down(5);
         app.transcript_visible_cells = ["ghi", "jkl"]
             .map(|line| line.chars().map(|c| c.to_string()).collect())
             .to_vec();
+        app.transcript_visible_cells_offset = app.scroll_offset;
         app.cache_visible_transcript_rows();
 
-        let (selected, click) =
-            app.end_transcript_selection(ratatui::layout::Position::new(12, 6));
+        let (selected, click) = app.end_transcript_selection(ratatui::layout::Position::new(12, 6));
         assert_eq!(selected.as_deref(), Some("abc\ndef\nghi\njkl"));
         assert_eq!(click, None);
         let selection = app.transcript_selection;
         app.scroll_transcript_up(1);
         assert_eq!(app.transcript_selection, selection);
+    }
+
+    #[test]
+    fn transcript_selection_scroll_bursts_do_not_skip_uncached_rows() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.transcript_text_rect = ratatui::layout::Rect::new(10, 5, 3, 2);
+        app.transcript_max_scroll = 4;
+        app.transcript_visible_cells = ["abc", "def"]
+            .map(|line| line.chars().map(|c| c.to_string()).collect())
+            .to_vec();
+
+        assert!(app.begin_transcript_selection(ratatui::layout::Position::new(10, 5)));
+        for _ in 0..8 {
+            app.scroll_transcript_down(5);
+        }
+        assert_eq!(app.scroll_offset, 2);
+
+        app.transcript_visible_cells = ["ghi", "jkl"]
+            .map(|line| line.chars().map(|c| c.to_string()).collect())
+            .to_vec();
+        app.transcript_visible_cells_offset = app.scroll_offset;
+        app.cache_visible_transcript_rows();
+        for _ in 0..8 {
+            app.scroll_transcript_down(5);
+        }
+        assert_eq!(app.scroll_offset, 4);
+
+        app.transcript_visible_cells = ["mno", "pqr"]
+            .map(|line| line.chars().map(|c| c.to_string()).collect())
+            .to_vec();
+        app.transcript_visible_cells_offset = app.scroll_offset;
+        app.cache_visible_transcript_rows();
+        let (selected, _) = app.end_transcript_selection(ratatui::layout::Position::new(12, 6));
+
+        assert_eq!(selected.as_deref(), Some("abc\ndef\nghi\njkl\nmno\npqr"));
     }
 
     #[test]
