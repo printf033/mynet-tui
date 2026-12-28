@@ -38,7 +38,7 @@ struct Cli {
     #[arg(
         long,
         env = "MYNET_OPENAI_URL",
-        default_value = "http://127.0.0.1:4221/v1"
+        default_value = "http://127.0.0.1:4222/v1"
     )]
     openai_url: String,
 
