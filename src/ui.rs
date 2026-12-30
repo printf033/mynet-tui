@@ -307,12 +307,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
-fn render_header(frame: &mut Frame, app: &App, area: Rect) {
-    let status = if !app.net.online {
-        Span::styled(
-            format!(" ⚠ 内核未连接 ({}) ", app.clash_url),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )
+fn status_label(app: &App) -> (String, Color) {
+    if !app.net.online {
+        (format!("⚠ 内核未连接 ({})", app.clash_url), Color::Red)
     } else if app.streaming {
         let sp = SPINNER[app.spinner_tick % SPINNER.len()];
         let elapsed = app
@@ -326,14 +323,12 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         let detail = request_status
             .map(|status| format!(" · {status}"))
             .unwrap_or_default();
-        Span::styled(
+        (
             format!(
-                " {sp} Working {}{detail} ",
+                "{sp} Working {}{detail}",
                 crate::client::format_elapsed(elapsed)
             ),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            Color::Yellow,
         )
     } else if let Some(request_status) = app
         .request_status
@@ -345,11 +340,13 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             Color::Green
         };
-        Span::styled(format!(" ● {request_status} "), Style::default().fg(color))
+        (format!("● {request_status}"), color)
     } else {
-        Span::styled(" ● ready ", Style::default().fg(Color::Green))
-    };
+        ("● ready".to_string(), Color::Green)
+    }
+}
 
+fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let line = Line::from(vec![
         Span::raw(" "),
         Span::styled(
@@ -382,8 +379,6 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             app.total_usage.total_tokens.to_string(),
             Style::default().fg(Color::Gray),
         ),
-        Span::raw(" │"),
-        status,
     ]);
 
     let header = Paragraph::new(line).block(
@@ -1209,18 +1204,12 @@ fn wrap_composer_input(
 
 fn render_composer(frame: &mut Frame, app: &mut App, area: Rect) {
     app.composer_rect = area;
-    let title = if app.streaming {
-        let elapsed = app
-            .streaming_started_at
-            .map(|started| started.elapsed())
-            .unwrap_or_default();
-        format!(
-            " Composer (Working · {}) ",
-            crate::client::format_elapsed(elapsed)
-        )
-    } else {
-        " Composer (Enter send, /help commands) ".to_string()
-    };
+    let (status, status_color) = status_label(app);
+    let title = Line::from(vec![
+        Span::raw(" Composer ("),
+        Span::styled(status, Style::default().fg(status_color)),
+        Span::raw(") "),
+    ]);
     let inner_width = area.width.saturating_sub(2).max(1);
     let inner_height = area.height.saturating_sub(2).max(1);
     app.composer_text_rect = Rect::new(area.x + 1, area.y + 1, inner_width, inner_height);

@@ -924,6 +924,9 @@ async fn handle_key(
             app.cursor = app.input.len();
             app.cmd_selected = 0;
         }
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+            app.insert_char('\n');
+        }
         KeyCode::Enter => {
             if popup_open {
                 let idx = app.cmd_selected.min(matches.len() - 1);
