@@ -6,6 +6,7 @@ use crate::session::{
     current_workspace, derive_title, generate_session_id, select_sessions, truncate_id,
     unix_now_secs,
 };
+use ratatui::text::Line;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +14,8 @@ pub enum ViewMode {
     Chat,
     Network,
     Config,
-    Channels,
+    Inbound,
+    Outbound,
     Sessions,
 }
 
@@ -21,6 +23,22 @@ pub enum ViewMode {
 pub struct TranscriptPoint {
     pub row: u16,
     pub column: u16,
+}
+
+/// The expensive part of transcript rendering is turning every transcript item
+/// into wrapped, styled rows. Keep that result until content, width, or an
+/// expanded card changes. The frame still renders only the current viewport.
+#[derive(Clone)]
+pub struct TranscriptLayoutCache {
+    pub revision: u64,
+    pub transcript_len: usize,
+    pub width: u16,
+    pub area_width: u16,
+    pub spinner_tick: usize,
+    pub lines: Vec<Line<'static>>,
+    pub visual_offsets: Vec<usize>,
+    pub visual_line_count: usize,
+    pub output_ranges: Vec<(usize, usize, usize)>,
 }
 
 fn selected_text_from_cells(
@@ -168,89 +186,6 @@ impl SessionPickerState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChannelTestStatus {
-    Untested,
-    Testing,
-    Ok(u128),
-    Err(String),
-}
-
-#[derive(Debug, Clone)]
-pub struct ChannelForm {
-    pub editing_idx: Option<usize>,
-    pub field_idx: usize,
-    pub name: String,
-    pub provider: String,
-    pub base_url: String,
-    pub api_key: String,
-    pub model: String,
-    pub max_context_tokens: String,
-    pub enabled: bool,
-    pub priority: String,
-}
-
-impl ChannelForm {
-    pub fn new_empty() -> Self {
-        Self {
-            editing_idx: None,
-            field_idx: 0,
-            name: String::new(),
-            provider: "openai-compatible".to_string(),
-            base_url: "https://api.openai.com/v1".to_string(),
-            api_key: String::new(),
-            model: "gpt-4o".to_string(),
-            max_context_tokens: "0".to_string(),
-            enabled: true,
-            priority: "1".to_string(),
-        }
-    }
-
-    pub fn from_channel(idx: usize, ch: &crate::lua_config::ChannelConfig) -> Self {
-        Self {
-            editing_idx: Some(idx),
-            field_idx: 0,
-            name: ch.name.clone(),
-            provider: ch.provider.clone(),
-            base_url: ch.base_url.clone(),
-            api_key: ch.api_key.clone(),
-            model: ch.model.clone(),
-            max_context_tokens: ch.max_context_tokens.to_string(),
-            enabled: ch.enabled,
-            priority: ch.priority.to_string(),
-        }
-    }
-
-    pub fn active_field_mut(&mut self) -> Option<&mut String> {
-        match self.field_idx {
-            0 => Some(&mut self.name),
-            1 => Some(&mut self.provider),
-            2 => Some(&mut self.base_url),
-            3 => Some(&mut self.api_key),
-            4 => Some(&mut self.model),
-            6 => Some(&mut self.priority),
-            _ => None,
-        }
-    }
-
-    pub fn to_channel(&self) -> crate::lua_config::ChannelConfig {
-        crate::lua_config::ChannelConfig {
-            name: if self.name.trim().is_empty() {
-                "unnamed".to_string()
-            } else {
-                self.name.trim().to_string()
-            },
-            provider: self.provider.trim().to_string(),
-            base_url: self.base_url.trim().to_string(),
-            api_key: self.api_key.trim().to_string(),
-            model: self.model.trim().to_string(),
-            max_context_tokens: self.max_context_tokens.trim().parse::<u32>().unwrap_or(0),
-            enabled: self.enabled,
-            priority: self.priority.trim().parse::<i32>().unwrap_or(1),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TranscriptItem {
     User(String),
@@ -304,8 +239,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         takes_arg: false,
     },
     SlashCommand {
-        name: "/channels",
-        desc: "Toggle LLM Channel Manager (9router-style)",
+        name: "/inbound",
+        desc: "Configure mynet inbound listeners",
+        takes_arg: false,
+    },
+    SlashCommand {
+        name: "/outbound",
+        desc: "Configure mynet outbound dialers",
         takes_arg: false,
     },
     SlashCommand {
@@ -359,10 +299,10 @@ pub struct App {
     pub cfg_pane: usize,
     pub cfg_editing: Option<String>,
     pub cfg_status: Option<String>,
-    pub ch_selected: usize,
-    pub ch_form: Option<ChannelForm>,
-    pub ch_status: Option<String>,
-    pub ch_test_results: Vec<ChannelTestStatus>,
+    pub endpoint_index: usize,
+    pub endpoint_field: usize,
+    pub endpoint_editing: Option<String>,
+    pub endpoint_status: Option<String>,
     pub view_mode: ViewMode,
     pub total_usage: UsageStats,
     pub context_tokens: u64,
@@ -383,6 +323,10 @@ pub struct App {
     pub transcript_visible_cells: Vec<Vec<String>>,
     pub transcript_visible_cells_offset: u16,
     pub transcript_selection_cells: Vec<Option<Vec<String>>>,
+    /// Wrapped transcript rows retained between frames. Scrolling only changes
+    /// the viewport slice, so a long history is not reparsed on every mouse event.
+    pub transcript_layout_cache: Option<TranscriptLayoutCache>,
+    pub transcript_revision: u64,
     pub transcript_selected_text: Option<String>,
     pub transcript_selection: Option<(TranscriptPoint, TranscriptPoint)>,
     pub transcript_selection_anchor: Option<TranscriptPoint>,
@@ -412,13 +356,7 @@ fn resolve_model(model: &str, config: Option<&crate::lua_config::LuaConfigDoc>) 
         return model.to_string();
     }
 
-    config
-        .and_then(|c| {
-            c.active_channel_index()
-                .map(|idx| c.channels[idx].model.as_str())
-        })
-        .unwrap_or_default()
-        .to_string()
+    config.and_then(|c| c.active_model()).unwrap_or_default()
 }
 
 impl App {
@@ -456,10 +394,10 @@ impl App {
             cfg_pane: 0,
             cfg_editing: None,
             cfg_status: None,
-            ch_selected: 0,
-            ch_form: None,
-            ch_status: None,
-            ch_test_results: Vec::new(),
+            endpoint_index: 0,
+            endpoint_field: 0,
+            endpoint_editing: None,
+            endpoint_status: None,
             view_mode: ViewMode::Chat,
             total_usage: UsageStats::default(),
             context_tokens: 0,
@@ -480,6 +418,8 @@ impl App {
             transcript_visible_cells: Vec::new(),
             transcript_visible_cells_offset: 0,
             transcript_selection_cells: Vec::new(),
+            transcript_layout_cache: None,
+            transcript_revision: 0,
             transcript_selected_text: None,
             transcript_selection: None,
             transcript_selection_anchor: None,
@@ -762,6 +702,17 @@ impl App {
         self.transcript_selection_cells.clear();
     }
 
+    pub fn cancel_transcript_selection(&mut self) {
+        self.clear_transcript_selection();
+        if self
+            .request_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("Selected "))
+        {
+            self.request_status = None;
+        }
+    }
+
     pub fn cache_visible_transcript_rows(&mut self) {
         if self.transcript_selection_anchor.is_none() {
             return;
@@ -822,14 +773,24 @@ impl App {
     }
 
     pub fn begin_transcript_selection(&mut self, position: ratatui::layout::Position) -> bool {
+        // A click outside the text viewport is also a selection cancel. Clear
+        // the previous selection before checking the hit target so the status
+        // line cannot keep reporting bytes from an older selection.
+        self.clear_composer_selection();
+        self.clear_transcript_selection();
+        if self
+            .request_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("Selected "))
+        {
+            self.request_status = None;
+        }
         if !self.transcript_text_rect.contains(position) {
             return false;
         }
         let Some(point) = self.transcript_point(position) else {
             return false;
         };
-        self.clear_composer_selection();
-        self.clear_transcript_selection();
         self.transcript_selection_anchor = Some(point);
         self.transcript_selection_dragged = false;
         self.transcript_pending_click = Some(position);
@@ -908,6 +869,11 @@ impl App {
                 },
             )),
         )
+    }
+
+    pub fn invalidate_transcript_layout(&mut self) {
+        self.transcript_revision = self.transcript_revision.wrapping_add(1);
+        self.transcript_layout_cache = None;
     }
 
     pub fn clear_composer_selection(&mut self) {
@@ -994,6 +960,7 @@ impl App {
         if !self.expanded_tool_outputs.remove(&item_idx) {
             self.expanded_tool_outputs.insert(item_idx);
         }
+        self.invalidate_transcript_layout();
         true
     }
 
@@ -1007,6 +974,7 @@ impl App {
         self.session_has_content = true;
         self.session_dirty = true;
         self.transcript.push(TranscriptItem::User(text.clone()));
+        self.invalidate_transcript_layout();
         self.messages.push(ChatMessage {
             role: "user".into(),
             content: text,
@@ -1052,6 +1020,7 @@ impl App {
         self.session_dirty = false;
         self.messages.clear();
         self.transcript.clear();
+        self.invalidate_transcript_layout();
         self.total_usage = UsageStats::default();
         self.context_tokens = 0;
         self.streaming = false;
@@ -1071,6 +1040,7 @@ impl App {
         self.session_meta = saved.meta;
         self.messages = saved.messages;
         self.transcript = saved.transcript;
+        self.invalidate_transcript_layout();
         for item in &mut self.transcript {
             if let TranscriptItem::Assistant {
                 reasoning,
@@ -1122,6 +1092,7 @@ impl App {
                 {
                     *reasoning_complete = false;
                     reasoning.push_str(&r);
+                    self.invalidate_transcript_layout();
                 }
             }
             ClientEvent::TextDelta(t) => {
@@ -1142,6 +1113,7 @@ impl App {
                         *reasoning_duration_secs = Some(duration);
                     }
                     content.push_str(&t);
+                    self.invalidate_transcript_layout();
                 }
             }
             ClientEvent::Usage(u) => {
@@ -1191,6 +1163,7 @@ impl App {
                         });
                     }
                 }
+                self.invalidate_transcript_layout();
                 if self.session_has_content {
                     self.session_dirty = true;
                 }
@@ -1208,6 +1181,7 @@ impl App {
                 }
                 self.transcript
                     .push(TranscriptItem::System(format!("Error: {err}")));
+                self.invalidate_transcript_layout();
                 if self.session_has_content {
                     self.session_dirty = true;
                 }
@@ -1230,6 +1204,7 @@ impl App {
             }
             ClientEvent::PullNetResult(msg) => {
                 self.transcript.push(TranscriptItem::System(msg));
+                self.invalidate_transcript_layout();
             }
             ClientEvent::PullNetFinished(msg) => {
                 self.sub_groups = crate::subs::load_local_groups();
@@ -1286,6 +1261,7 @@ impl App {
                     ok: true,
                     finished: false,
                 });
+                self.invalidate_transcript_layout();
                 true
             }
             "tool_result" => {
@@ -1322,6 +1298,7 @@ impl App {
                         finished: true,
                     });
                 }
+                self.invalidate_transcript_layout();
                 true
             }
             "usage" => {
@@ -1339,6 +1316,7 @@ impl App {
                 }
                 self.transcript
                     .push(TranscriptItem::System(format!("[compact] {}", ke.output)));
+                self.invalidate_transcript_layout();
                 true
             }
             _ => false,
@@ -1365,49 +1343,6 @@ fn parse_compaction_tokens(output: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn config(channels: Vec<crate::lua_config::ChannelConfig>) -> crate::lua_config::LuaConfigDoc {
-        crate::lua_config::LuaConfigDoc {
-            path: std::path::PathBuf::new(),
-            lines: Vec::new(),
-            sections: Vec::new(),
-            channels,
-        }
-    }
-
-    #[test]
-    fn resolves_model_from_active_channel() {
-        let mut channel = crate::lua_config::ChannelConfig::default();
-        channel.model = "channel-model".into();
-        let config = config(vec![channel]);
-
-        assert_eq!(resolve_model("", Some(&config)), "channel-model");
-    }
-
-    #[test]
-    fn resolves_model_from_highest_priority_channel() {
-        let mut lower = crate::lua_config::ChannelConfig::default();
-        lower.model = "lower-priority".into();
-        lower.priority = 1;
-        let mut higher = crate::lua_config::ChannelConfig::default();
-        higher.model = "higher-priority".into();
-        higher.priority = 2;
-        let config = config(vec![lower, higher]);
-
-        assert_eq!(resolve_model("", Some(&config)), "higher-priority");
-    }
-
-    #[test]
-    fn activating_channel_makes_it_the_selected_channel() {
-        let mut lower = crate::lua_config::ChannelConfig::default();
-        lower.priority = 1;
-        let mut higher = crate::lua_config::ChannelConfig::default();
-        higher.priority = 2;
-        let mut config = config(vec![lower, higher]);
-
-        assert_eq!(config.activate_channel(0).unwrap().priority, 3);
-        assert_eq!(config.active_channel_index(), Some(0));
-    }
 
     #[test]
     fn transcript_drag_selects_visible_text_for_copy() {

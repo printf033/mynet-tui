@@ -182,6 +182,14 @@ pub struct ProxyRow {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct InboundRow {
+    pub tag: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct NetworkSnapshot {
     pub online: bool,
     pub up_rate: u64,
@@ -189,6 +197,7 @@ pub struct NetworkSnapshot {
     pub upload_total: u64,
     pub download_total: u64,
     pub rules_count: usize,
+    pub inbounds: Vec<InboundRow>,
     pub proxies: Vec<ProxyRow>,
     pub connections: Vec<ConnectionRow>,
 }
@@ -454,6 +463,26 @@ impl MynetClient {
                         download: c["download"].as_u64().unwrap_or(0),
                     });
                 }
+            }
+        }
+
+        if let Ok(resp) = self
+            .http
+            .get(format!("{}/inbounds", self.clash_base))
+            .headers(self.clash_headers())
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(v) = resp.json::<serde_json::Value>().await
+            && let Some(arr) = v["inbounds"].as_array()
+        {
+            for inbound in arr {
+                snap.inbounds.push(InboundRow {
+                    tag: inbound["tag"].as_str().unwrap_or("").to_string(),
+                    protocol: inbound["protocol"].as_str().unwrap_or("").to_string(),
+                    host: inbound["host"].as_str().unwrap_or("").to_string(),
+                    port: inbound["port"].as_u64().unwrap_or(0) as u16,
+                });
             }
         }
 
@@ -830,6 +859,7 @@ impl MynetClient {
         let resp = self
             .http
             .put(&url)
+            .headers(self.clash_headers())
             .json(&body)
             .send()
             .await

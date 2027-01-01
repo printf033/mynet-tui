@@ -1,4 +1,4 @@
-use crate::app::{App, TranscriptItem, ViewMode};
+use crate::app::{App, TranscriptItem, TranscriptLayoutCache, ViewMode};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -256,7 +256,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Header
-            Constraint::Min(5),    // Transcript
+            // Keep the composer anchored at the bottom. A positive minimum
+            // here can make the vertical layout exceed a short terminal and
+            // let the transcript compete with the composer for rows.
+            Constraint::Min(0),    // Transcript
             Constraint::Length(4), // Composer
         ])
         .split(area);
@@ -286,14 +289,14 @@ pub fn render(frame: &mut Frame, app: &mut App) {
             );
             render_config(frame, app, cfg_area);
         }
-        ViewMode::Channels => {
-            let ch_area = Rect::new(
+        ViewMode::Inbound | ViewMode::Outbound => {
+            let endpoint_area = Rect::new(
                 chunks[1].x,
                 chunks[1].y,
                 chunks[1].width,
                 chunks[1].height + chunks[2].height,
             );
-            render_channels(frame, app, ch_area);
+            render_endpoint_config(frame, app, endpoint_area);
         }
         ViewMode::Sessions => {
             let sessions_area = Rect::new(
@@ -593,12 +596,7 @@ fn render_markdown_lines(content: &str) -> Vec<Line<'static>> {
     out
 }
 
-fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
-    app.transcript_rect = area;
-    app.tool_output_hit_rects.clear();
-    let inner_width = area.width.saturating_sub(3).max(1);
-    let inner_height = area.height.saturating_sub(2);
-    app.transcript_text_rect = Rect::new(area.x + 1, area.y + 1, inner_width, inner_height);
+fn build_transcript_layout(app: &App, area_width: u16, inner_width: u16) -> TranscriptLayoutCache {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut output_ranges: Vec<(usize, usize, usize)> = Vec::new();
 
@@ -726,7 +724,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     "✗"
                 };
-                let head_width = area.width.saturating_sub(16) as usize;
+                let head_width = area_width.saturating_sub(16) as usize;
                 // Codewhale header model (tool_card.rs
                 // tool_header_summary_for_name + command_header_summary):
                 // never dump the args JSON — a shell call reads as "$ cmd",
@@ -752,7 +750,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
                 // tools on per-key "▏ key: value" rows (Codewhale
                 // render_card_detail_line); wrapped rows align under the label.
                 if !args.is_empty() {
-                    let detail_width = area.width.saturating_sub(8) as usize;
+                    let detail_width = area_width.saturating_sub(8) as usize;
                     lines.extend(render_args_detail(name, args, detail_width, card_rail));
                 }
                 if !output.is_empty() {
@@ -827,21 +825,50 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut visual_line_count = 0usize;
     for line in &lines {
         visual_offsets.push(visual_line_count);
-        visual_line_count += Paragraph::new(line.clone())
-            .wrap(Wrap { trim: false })
-            .line_count(inner_width);
+        visual_line_count += line
+            .width()
+            .saturating_add(inner_width.saturating_sub(1) as usize)
+            .checked_div(inner_width as usize)
+            .unwrap_or(1)
+            .max(1);
     }
     visual_offsets.push(visual_line_count);
-    let para = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(" Transcript ")
-                .borders(Borders::ALL)
-                .padding(Padding::right(1))
-                .border_style(Style::default().fg(Color::DarkGray)),
-        )
-        .wrap(Wrap { trim: false });
-    let total_visual_lines = visual_line_count;
+    TranscriptLayoutCache {
+        revision: app.transcript_revision,
+        transcript_len: app.transcript.len(),
+        width: inner_width,
+        area_width,
+        spinner_tick: app.spinner_tick,
+        lines,
+        visual_offsets,
+        visual_line_count,
+        output_ranges,
+    }
+}
+
+fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
+    app.transcript_rect = area;
+    app.tool_output_hit_rects.clear();
+    let inner_width = area.width.saturating_sub(3).max(1);
+    let inner_height = area.height.saturating_sub(2);
+    app.transcript_text_rect = Rect::new(area.x + 1, area.y + 1, inner_width, inner_height);
+    let layout_is_current = app.transcript_layout_cache.as_ref().is_some_and(|cache| {
+        cache.revision == app.transcript_revision
+            && cache.transcript_len == app.transcript.len()
+            && cache.width == inner_width
+            && cache.area_width == area.width
+            && (!app.streaming || cache.spinner_tick == app.spinner_tick)
+    });
+    if !layout_is_current {
+        app.transcript_layout_cache = Some(build_transcript_layout(app, area.width, inner_width));
+    }
+    let layout = app
+        .transcript_layout_cache
+        .as_ref()
+        .expect("transcript layout cache");
+    let visual_offsets = &layout.visual_offsets;
+    let output_ranges = &layout.output_ranges;
+    let total_visual_lines = layout.visual_line_count;
     let total_lines = total_visual_lines.min(u16::MAX as usize) as u16;
     let max_scroll = total_lines.saturating_sub(inner_height);
     app.transcript_max_scroll = max_scroll;
@@ -855,7 +882,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     let scroll = app.scroll_offset;
-    for (idx, start, end) in output_ranges {
+    for &(idx, start, end) in output_ranges.iter() {
         let start = visual_offsets[start].min(u16::MAX as usize) as u16;
         let end = visual_offsets[end].min(u16::MAX as usize) as u16;
         if end <= scroll {
@@ -870,7 +897,32 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
             ));
         }
     }
-    frame.render_widget(para.scroll((scroll, 0)), area);
+    // Render only the logical rows intersecting the viewport. This keeps a
+    // wheel event proportional to the terminal height, even for huge sessions.
+    let first_line = visual_offsets
+        .partition_point(|&offset| offset <= usize::from(scroll))
+        .saturating_sub(1);
+    let last_line = visual_offsets
+        .partition_point(|&offset| offset < usize::from(scroll.saturating_add(inner_height)))
+        .min(layout.lines.len());
+    let visible_lines = layout.lines[first_line..last_line].to_vec();
+    let para = Paragraph::new(visible_lines)
+        .block(
+            Block::default()
+                .title(" Transcript ")
+                .borders(Borders::ALL)
+                .padding(Padding::right(1))
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+        .wrap(Wrap { trim: false });
+    let local_scroll = scroll.saturating_sub(
+        visual_offsets
+            .get(first_line)
+            .copied()
+            .unwrap_or_default()
+            .min(u16::MAX as usize) as u16,
+    );
+    frame.render_widget(para.scroll((local_scroll, 0)), area);
     app.transcript_visible_cells = (0..inner_height)
         .map(|row| {
             let mut cells = Vec::with_capacity(inner_width as usize);
@@ -1318,23 +1370,16 @@ fn render_network(frame: &mut Frame, app: &App, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Traffic summary
-            Constraint::Length(3), // Subscription Group Tabs (Throne-style)
-            Constraint::Min(8),    // Group Nodes
-            Constraint::Length(7), // Active Connections
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(7),
         ])
         .split(area);
 
-    let active_label = app
-        .active_node
-        .as_ref()
-        .map(|(g, n)| format!("{g}/{n}"))
-        .unwrap_or_else(|| "none".to_string());
-    let notice_or_hint = app
+    let notice = app
         .net_notice
         .as_deref()
-        .unwrap_or("←/→ Group  ↑/↓ Node  Enter Select  t Test  u Pull  Esc Back");
-
+        .unwrap_or("Live Core inbounds/outbounds · Esc Back");
     let summary = Line::from(vec![
         Span::styled(" ↑ ", Style::default().fg(Color::Green)),
         Span::styled(
@@ -1351,126 +1396,71 @@ fn render_network(frame: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-            " │ Rules:{} Conns:{} │ Active: {} │ {}",
+            " │ Rules:{} Connections:{} Inbounds:{} Outbounds:{} │ {}",
             app.net.rules_count,
             app.net.connections.len(),
-            active_label,
-            notice_or_hint
+            app.net.inbounds.len(),
+            app.net.proxies.len(),
+            notice
         )),
     ]);
     let summary_box = Paragraph::new(summary).block(
         Block::default()
-            .title(" Kernel Network (Throne) ")
+            .title(" Kernel Network · Core Routing ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Cyan)),
     );
     frame.render_widget(summary_box, rows[0]);
 
-    // Group Tabs
-    let mut tab_spans = Vec::new();
-    if app.sub_groups.is_empty() {
-        tab_spans.push(Span::styled(
-            " No groups in ./local/ — press 'u' or run /pull_net ",
-            Style::default().fg(Color::DarkGray),
-        ));
+    let endpoint_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[1]);
+
+    let configured_inbounds = app
+        .lua_config
+        .as_ref()
+        .map(|config| config.inbounds.as_slice())
+        .unwrap_or(&[]);
+    let inbound_rows = if app.net.inbounds.is_empty() {
+        configured_inbounds
+            .iter()
+            .map(|inbound| {
+                Row::new(vec![
+                    Cell::from(inbound.tag.as_str()),
+                    Cell::from(inbound.protocol.as_str()),
+                    Cell::from(format!("{}:{}", inbound.host, inbound.port)),
+                ])
+            })
+            .collect::<Vec<_>>()
     } else {
-        for (idx, g) in app.sub_groups.iter().enumerate() {
-            let label = format!(" {} ({}) ", g.name, g.nodes.len());
-            if idx == app.selected_group {
-                tab_spans.push(Span::styled(
-                    label,
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            } else {
-                tab_spans.push(Span::styled(label, Style::default().fg(Color::Gray)));
-            }
-            tab_spans.push(Span::raw(" "));
-        }
-    }
-    let tabs_box = Paragraph::new(Line::from(tab_spans)).block(
-        Block::default()
-            .title(" Groups (←/→ or Tab) ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Blue)),
-    );
-    frame.render_widget(tabs_box, rows[1]);
-
-    // Nodes Table for selected group
-    let (group_title, node_rows): (String, Vec<Row>) =
-        if let Some(group) = app.sub_groups.get(app.selected_group) {
-            let title = format!(" Nodes: {} [{}] ", group.name, group.source_file);
-            let r = group
-                .nodes
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    let is_sel = i == app.selected_node;
-                    let is_act = app
-                        .active_node
-                        .as_ref()
-                        .is_some_and(|(ag, an)| ag == &group.name && an == &n.name);
-                    let marker = match (is_sel, is_act) {
-                        (true, true) => "▶ ●",
-                        (true, false) => "▶  ",
-                        (false, true) => "  ●",
-                        (false, false) => "   ",
-                    };
-                    let style = if is_sel {
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD)
-                    } else if is_act {
-                        Style::default().fg(Color::Green)
-                    } else {
-                        Style::default()
-                    };
-                    let latency_cell = match n.latency_ms {
-                        None => Cell::from("-").style(Style::default().fg(Color::DarkGray)),
-                        Some(-2) => Cell::from("udp ok").style(Style::default().fg(Color::Green)),
-                        Some(ms) if ms < 0 => {
-                            Cell::from("timeout").style(Style::default().fg(Color::Red))
-                        }
-                        Some(ms) => {
-                            let c = if ms < 200 {
-                                Color::Green
-                            } else if ms < 500 {
-                                Color::Yellow
-                            } else {
-                                Color::Red
-                            };
-                            Cell::from(format!("{ms} ms")).style(Style::default().fg(c))
-                        }
-                    };
-                    Row::new(vec![
-                        Cell::from(marker),
-                        Cell::from(n.name.as_str()),
-                        Cell::from(n.kind.as_str()),
-                        Cell::from(format!("{}:{}", n.server, n.port)),
-                        latency_cell,
-                    ])
-                    .style(style)
-                })
-                .collect();
-            (title, r)
-        } else {
-            (" Nodes ".to_string(), Vec::new())
-        };
-
-    let nodes_table = Table::new(
-        node_rows,
+        app.net
+            .inbounds
+            .iter()
+            .map(|inbound| {
+                Row::new(vec![
+                    Cell::from(inbound.tag.as_str()),
+                    Cell::from(inbound.protocol.as_str()),
+                    Cell::from(format!("{}:{}", inbound.host, inbound.port)),
+                ])
+            })
+            .collect::<Vec<_>>()
+    };
+    let inbound_count = if app.net.inbounds.is_empty() {
+        configured_inbounds.len()
+    } else {
+        app.net.inbounds.len()
+    };
+    let inbound_table = Table::new(
+        inbound_rows,
         [
-            Constraint::Length(4),
-            Constraint::Percentage(38),
-            Constraint::Percentage(14),
             Constraint::Percentage(32),
-            Constraint::Percentage(12),
+            Constraint::Percentage(25),
+            Constraint::Percentage(43),
         ],
     )
     .header(
-        Row::new(vec!["", "Node", "Type", "Server:Port", "Latency"]).style(
+        Row::new(vec!["Tag", "Protocol", "Listen"]).style(
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
@@ -1478,36 +1468,63 @@ fn render_network(frame: &mut Frame, app: &App, area: Rect) {
     )
     .block(
         Block::default()
-            .title(group_title)
+            .title(format!(" Inbounds ({inbound_count}) "))
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::DarkGray)),
+            .border_style(Style::default().fg(Color::Blue)),
     );
-    let mut table_state = ratatui::widgets::TableState::default();
-    if app
-        .sub_groups
-        .get(app.selected_group)
-        .is_some_and(|g| !g.nodes.is_empty())
-    {
-        table_state.select(Some(app.selected_node));
-    }
-    frame.render_stateful_widget(nodes_table, rows[2], &mut table_state);
+    frame.render_widget(inbound_table, endpoint_cols[0]);
 
-    let conn_rows: Vec<Row> = app
+    let outbound_rows = app
         .net
-        .connections
+        .proxies
         .iter()
-        .map(|c| {
+        .map(|proxy| {
             Row::new(vec![
-                Cell::from(c.id.as_str()),
-                Cell::from(c.network.as_str()),
-                Cell::from(c.target.as_str()),
-                Cell::from(c.outbound.as_str()),
-                Cell::from(format_bytes(c.upload)),
-                Cell::from(format_bytes(c.download)),
+                Cell::from(proxy.name.as_str()),
+                Cell::from(proxy.kind.as_str()),
+                Cell::from("LIVE"),
+                Cell::from(proxy.selected.as_str()),
             ])
         })
-        .collect();
-    let conns_table = Table::new(
+        .collect::<Vec<_>>();
+    let outbound_table = Table::new(
+        outbound_rows,
+        [
+            Constraint::Percentage(34),
+            Constraint::Percentage(22),
+            Constraint::Length(6),
+            Constraint::Percentage(44),
+        ],
+    )
+    .header(
+        Row::new(vec!["Tag", "Type", "State", "Selected"]).style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .block(
+        Block::default()
+            .title(format!(
+                " Outbounds ({}) · live /proxies ",
+                app.net.proxies.len()
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Green)),
+    );
+    frame.render_widget(outbound_table, endpoint_cols[1]);
+
+    let conn_rows = app.net.connections.iter().map(|connection| {
+        Row::new(vec![
+            Cell::from(connection.id.as_str()),
+            Cell::from(connection.network.as_str()),
+            Cell::from(connection.target.as_str()),
+            Cell::from(connection.outbound.as_str()),
+            Cell::from(format_bytes(connection.upload)),
+            Cell::from(format_bytes(connection.download)),
+        ])
+    });
+    let connections = Table::new(
         conn_rows,
         [
             Constraint::Length(8),
@@ -1531,7 +1548,7 @@ fn render_network(frame: &mut Frame, app: &App, area: Rect) {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray)),
     );
-    frame.render_widget(conns_table, rows[3]);
+    frame.render_widget(connections, rows[2]);
 }
 
 fn render_config(frame: &mut Frame, app: &App, area: Rect) {
@@ -1638,6 +1655,95 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(status, rows[1]);
 }
 
+fn render_endpoint_config(frame: &mut Frame, app: &App, area: Rect) {
+    use crate::lua_config::EndpointKind;
+    let kind = if app.view_mode == ViewMode::Inbound {
+        EndpointKind::Inbound
+    } else {
+        EndpointKind::Outbound
+    };
+    let title = if kind == EndpointKind::Inbound {
+        " Inbound Config "
+    } else {
+        " Outbound Config "
+    };
+    let Some(doc) = &app.lua_config else {
+        frame.render_widget(
+            Paragraph::new("No config.lua found. Set MYNET_CONFIG first.")
+                .block(Block::default().borders(Borders::ALL).title(title)),
+            area,
+        );
+        return;
+    };
+    let fields = crate::lua_config::LuaConfigDoc::endpoint_fields(kind);
+    let count = doc.endpoint_count(kind);
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(3)])
+        .split(area);
+    let rows = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
+        .split(vertical[0]);
+    let items = (0..count)
+        .map(|idx| {
+            let marker = if idx == app.endpoint_index { ">" } else { " " };
+            ListItem::new(format!(
+                " {marker} {}",
+                doc.endpoint_value(kind, idx, "tag").trim_matches('"')
+            ))
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" Endpoints ({count}) ")),
+        ),
+        rows[0],
+    );
+    let selected = app.endpoint_index.min(count.saturating_sub(1));
+    let field_items = fields
+        .iter()
+        .enumerate()
+        .map(|(idx, field)| {
+            let value = if idx == app.endpoint_field
+                && let Some(buf) = &app.endpoint_editing
+            {
+                buf.clone()
+            } else {
+                doc.endpoint_value(kind, selected, field)
+            };
+            let style = if idx == app.endpoint_field {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            ListItem::new(format!(" {:<18} = {}", field, value)).style(style)
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        List::new(field_items).block(Block::default().borders(Borders::ALL).title(format!(
+            " {} · {} ",
+            doc.path.display(),
+            if app.endpoint_editing.is_some() {
+                "editing"
+            } else {
+                ""
+            }
+        ))),
+        rows[1],
+    );
+    let status = app.endpoint_status.as_deref().unwrap_or("j/k: select · Tab: fields · Enter: edit · a: add · d: delete · s: save · r: save & reload · Esc: back");
+    frame.render_widget(
+        Paragraph::new(status).block(Block::default().borders(Borders::ALL)),
+        vertical[1],
+    );
+}
+
 fn render_command_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
     let matches = app.matching_commands();
     if matches.is_empty() {
@@ -1691,176 +1797,6 @@ fn render_command_popup(frame: &mut Frame, app: &App, composer_area: Rect) {
     );
     frame.render_widget(ratatui::widgets::Clear, popup_area);
     frame.render_widget(popup, popup_area);
-}
-
-fn mask_api_key(key: &str) -> String {
-    let t = key.trim();
-    if t.is_empty() {
-        return "(empty)".to_string();
-    }
-    if t.len() <= 8 {
-        return "****".to_string();
-    }
-    format!("{}****{}", &t[..3], &t[t.len() - 4..])
-}
-
-fn render_channels(frame: &mut Frame, app: &App, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(5), Constraint::Length(3)])
-        .split(area);
-
-    let Some(doc) = app.lua_config.as_ref() else {
-        let msg = Paragraph::new("config.lua not found. Set MYNET_CONFIG or run from mynet root.")
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Channels (9router-style) "),
-            )
-            .style(Style::default().fg(Color::Red));
-        frame.render_widget(msg, chunks[0]);
-        return;
-    };
-
-    let active_channel = doc.active_channel_index();
-
-    let rows: Vec<Row> = doc
-        .channels
-        .iter()
-        .enumerate()
-        .map(|(i, ch)| {
-            let is_active = active_channel == Some(i);
-            let active_cell = if is_active { "●" } else { " " };
-            let enabled_cell = if ch.enabled { "ON" } else { "OFF" };
-            let test_cell = match app.ch_test_results.get(i) {
-                Some(crate::app::ChannelTestStatus::Testing) => "Testing...".to_string(),
-                Some(crate::app::ChannelTestStatus::Ok(ms)) => format!("OK ({ms}ms)"),
-                Some(crate::app::ChannelTestStatus::Err(e)) => {
-                    let short: String = e.chars().take(18).collect();
-                    format!("ERR: {short}")
-                }
-                _ => "-".to_string(),
-            };
-            let style = if i == app.ch_selected {
-                Style::default()
-                    .bg(Color::DarkGray)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if !ch.enabled {
-                Style::default().fg(Color::DarkGray)
-            } else if is_active {
-                Style::default().fg(Color::Green)
-            } else {
-                Style::default()
-            };
-            Row::new(vec![
-                Cell::from(active_cell),
-                Cell::from(ch.name.clone()),
-                Cell::from(ch.provider.clone()),
-                Cell::from(ch.model.clone()),
-                Cell::from(ch.base_url.clone()),
-                Cell::from(mask_api_key(&ch.api_key)),
-                Cell::from(enabled_cell),
-                Cell::from(ch.priority.to_string()),
-                Cell::from(test_cell),
-            ])
-            .style(style)
-        })
-        .collect();
-
-    let header = Row::new(vec![
-        " ", "Name", "Provider", "Model", "Base URL", "API Key", "State", "Prio", "Health",
-    ])
-    .style(
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    );
-
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(2),
-            Constraint::Length(16),
-            Constraint::Length(18),
-            Constraint::Length(22),
-            Constraint::Min(22),
-            Constraint::Length(13),
-            Constraint::Length(6),
-            Constraint::Length(5),
-            Constraint::Length(14),
-        ],
-    )
-    .header(header)
-    .block(Block::default().borders(Borders::ALL).title(format!(
-        " LLM Channels ({}) — Stored in {} ",
-        doc.channels.len(),
-        doc.path.display()
-    )));
-
-    frame.render_widget(table, chunks[0]);
-
-    let status_text = app.ch_status.as_deref().unwrap_or(
-        "Enter/a: Activate | n: New | e: Edit | d: Delete | Space: Toggle | t: Test | Esc: Back",
-    );
-    let status_bar = Paragraph::new(status_text)
-        .block(Block::default().borders(Borders::ALL).title(" Actions "))
-        .style(Style::default().fg(Color::Yellow));
-    frame.render_widget(status_bar, chunks[1]);
-
-    if let Some(form) = app.ch_form.as_ref() {
-        render_channel_form(frame, form, area);
-    }
-}
-
-fn render_channel_form(frame: &mut Frame, form: &crate::app::ChannelForm, area: Rect) {
-    let w = area.width.min(72);
-    let h = 15u16.min(area.height);
-    let x = area.x + (area.width.saturating_sub(w)) / 2;
-    let y = area.y + (area.height.saturating_sub(h)) / 2;
-    let popup = Rect::new(x, y, w, h);
-
-    let title = if form.editing_idx.is_some() {
-        " Edit Channel (Tab/Up/Down: field, Enter: save, Esc: cancel) "
-    } else {
-        " New Channel (Tab/Up/Down: field, Enter: save, Esc: cancel) "
-    };
-
-    let fields = [
-        ("Name", form.name.as_str()),
-        ("Provider", form.provider.as_str()),
-        ("Base URL", form.base_url.as_str()),
-        ("API Key", form.api_key.as_str()),
-        ("Model", form.model.as_str()),
-        ("Enabled", if form.enabled { "true" } else { "false" }),
-        ("Priority", form.priority.as_str()),
-    ];
-
-    let lines: Vec<Line> = fields
-        .iter()
-        .enumerate()
-        .map(|(idx, (label, val))| {
-            let active = idx == form.field_idx;
-            let prefix = if active { "> " } else { "  " };
-            let style = if active {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            Line::from(Span::styled(format!("{prefix}{label:<10}: {val}"), style))
-        })
-        .collect();
-
-    let modal = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(Style::default().fg(Color::Cyan)),
-    );
-    frame.render_widget(ratatui::widgets::Clear, popup);
-    frame.render_widget(modal, popup);
 }
 
 #[cfg(test)]

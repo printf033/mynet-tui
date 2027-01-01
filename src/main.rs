@@ -197,6 +197,11 @@ async fn run_loop(
             // baseline if Core is temporarily unavailable instead of falling
             // back to zero and replaying the old buffer later.
             let mut since_seq: Option<u64> = None;
+            // Descendant run ownership is stable for a TUI process; loading the
+            // full session list every poll made large agent histories costly.
+            if let Ok(sessions) = bg_client.fetch_agent_sessions().await {
+                register_descendant_run_ids(&bg_run_ids, &sessions);
+            }
             let mut tick = tokio::time::interval(Duration::from_millis(500));
             loop {
                 tick.tick().await;
@@ -205,9 +210,6 @@ async fn run_loop(
                 }
                 if let Ok(snap) = bg_client.fetch_network_snapshot().await {
                     let _ = bg_tx.send(ClientEvent::NetworkUpdated(snap));
-                }
-                if let Ok(sessions) = bg_client.fetch_agent_sessions().await {
-                    register_descendant_run_ids(&bg_run_ids, &sessions);
                 }
                 let cursor = since_seq.unwrap_or(0);
                 if let Ok((latest, events)) = bg_client.fetch_agent_events(cursor).await {
@@ -261,6 +263,9 @@ async fn run_loop(
             Some(Ok(te)) = term_events.next() => {
                 if let Event::Mouse(mouse) = te {
                     let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        app.cancel_transcript_selection();
+                    }
                     match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left)
                             if app.transcript_bottom_button_rect.contains(pos) =>
@@ -306,6 +311,14 @@ async fn run_loop(
                             if let Some(text) = selected_text.as_deref() {
                                 app.request_status =
                                     Some(format!("Selected {} bytes", text.len()));
+                            } else if app
+                                .request_status
+                                .as_deref()
+                                .is_some_and(|status| status.starts_with("Selected "))
+                            {
+                                // A click without a new drag cancels the old
+                                // selection; do not keep showing its byte count.
+                                app.request_status = None;
                             }
                             if let Some(position) = click {
                                 app.toggle_tool_output_at(position);
@@ -434,6 +447,7 @@ async fn flush_current_session(app: &mut App, actor: &PersistenceActor) {
             "Persistence warning: {}",
             report.failures.join("; ")
         )));
+        app.invalidate_transcript_layout();
     }
 }
 
@@ -442,6 +456,7 @@ async fn load_session_by_id(app: &mut App, actor: &PersistenceActor, id: &str) {
         app.transcript.push(TranscriptItem::System(
             "Cannot switch sessions while streaming. Wait for the current reply to finish.".into(),
         ));
+        app.invalidate_transcript_layout();
         return;
     }
     flush_current_session(app, actor).await;
@@ -456,6 +471,7 @@ async fn load_session_by_id(app: &mut App, actor: &PersistenceActor, id: &str) {
                 app.session_picker.status = Some(msg);
             } else {
                 app.transcript.push(TranscriptItem::System(msg));
+                app.invalidate_transcript_layout();
             }
         }
     }
@@ -472,225 +488,6 @@ async fn handle_key(
 ) {
     if app.view_mode == ViewMode::Sessions {
         handle_sessions_key(app, key, actor).await;
-        return;
-    }
-
-    if app.view_mode == ViewMode::Channels {
-        if let Some(mut form) = app.ch_form.take() {
-            match key.code {
-                KeyCode::Esc => {
-                    app.ch_status = Some("Channel edit cancelled".into());
-                }
-                KeyCode::Tab | KeyCode::Down => {
-                    form.field_idx = (form.field_idx + 1) % 7;
-                    app.ch_form = Some(form);
-                }
-                KeyCode::BackTab | KeyCode::Up => {
-                    form.field_idx = if form.field_idx == 0 {
-                        6
-                    } else {
-                        form.field_idx - 1
-                    };
-                    app.ch_form = Some(form);
-                }
-                KeyCode::Char(' ') if form.field_idx == 5 => {
-                    form.enabled = !form.enabled;
-                    app.ch_form = Some(form);
-                }
-                KeyCode::Backspace => {
-                    if let Some(f) = form.active_field_mut() {
-                        f.pop();
-                    }
-                    app.ch_form = Some(form);
-                }
-                KeyCode::Char(c) => {
-                    if let Some(f) = form.active_field_mut() {
-                        f.push(c);
-                    }
-                    app.ch_form = Some(form);
-                }
-                KeyCode::Enter => {
-                    let ch = form.to_channel();
-                    if let Some(doc) = app.lua_config.as_mut() {
-                        if let Some(idx) = form.editing_idx {
-                            if idx < doc.channels.len() {
-                                doc.channels[idx] = ch;
-                            }
-                        } else {
-                            doc.channels.push(ch);
-                            app.ch_selected = doc.channels.len().saturating_sub(1);
-                        }
-                        match doc.save_channels() {
-                            Ok(()) => {
-                                app.ch_status = Some("Channel saved to config.lua".into());
-                            }
-                            Err(e) => {
-                                app.ch_status = Some(format!("Save failed: {e}"));
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    app.ch_form = Some(form);
-                }
-            }
-            return;
-        }
-
-        let ch_count = app
-            .lua_config
-            .as_ref()
-            .map(|d| d.channels.len())
-            .unwrap_or(0);
-
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                app.view_mode = ViewMode::Chat;
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if ch_count > 0 {
-                    app.ch_selected = app.ch_selected.saturating_sub(1);
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if ch_count > 0 {
-                    app.ch_selected = (app.ch_selected + 1).min(ch_count - 1);
-                }
-            }
-            KeyCode::Char('n') => {
-                app.ch_form = Some(crate::app::ChannelForm::new_empty());
-            }
-            KeyCode::Char('e') => {
-                if let Some(doc) = app.lua_config.as_ref() {
-                    if let Some(ch) = doc.channels.get(app.ch_selected) {
-                        app.ch_form =
-                            Some(crate::app::ChannelForm::from_channel(app.ch_selected, ch));
-                    }
-                }
-            }
-            KeyCode::Char('d') => {
-                if let Some(doc) = app.lua_config.as_mut() {
-                    if app.ch_selected < doc.channels.len() {
-                        let removed = doc.channels.remove(app.ch_selected);
-                        if app.ch_selected >= doc.channels.len() && !doc.channels.is_empty() {
-                            app.ch_selected = doc.channels.len() - 1;
-                        }
-                        match doc.save_channels() {
-                            Ok(()) => {
-                                app.ch_status = Some(format!("Deleted channel '{}'", removed.name));
-                            }
-                            Err(e) => {
-                                app.ch_status = Some(format!("Delete failed: {e}"));
-                            }
-                        }
-                    }
-                }
-            }
-            KeyCode::Char(' ') => {
-                if let Some(doc) = app.lua_config.as_mut() {
-                    if let Some(ch) = doc.channels.get_mut(app.ch_selected) {
-                        ch.enabled = !ch.enabled;
-                        let name = ch.name.clone();
-                        let state = if ch.enabled { "enabled" } else { "disabled" };
-                        match doc.save_channels() {
-                            Ok(()) => {
-                                app.ch_status = Some(format!("Channel '{}' {state}", name));
-                                app.model = doc
-                                    .active_channel_index()
-                                    .map(|idx| doc.channels[idx].model.clone())
-                                    .unwrap_or_default();
-                            }
-                            Err(e) => {
-                                app.ch_status = Some(format!("Save failed: {e}"));
-                            }
-                        }
-                    }
-                }
-            }
-            KeyCode::Enter | KeyCode::Char('a') => {
-                if let Some(doc) = app.lua_config.as_mut() {
-                    if let Some(ch) = doc.activate_channel(app.ch_selected) {
-                        match doc.save_channels() {
-                            Ok(()) => {
-                                app.model = ch.model.clone();
-                                app.ch_status = Some(format!(
-                                    "Activated '{}' ({}) -> hot-reloading kernel...",
-                                    ch.name, ch.model
-                                ));
-                                let c = client.clone();
-                                let tx2 = ev_tx.clone();
-                                tokio::spawn(async move {
-                                    let msg = match c.reload_kernel().await {
-                                        Ok(s) => format!("Kernel hot-reloaded: {s}"),
-                                        Err(e) => format!("Saved, but hot-reload failed: {e}"),
-                                    };
-                                    let _ = tx2.send(ClientEvent::PullNetResult(msg));
-                                });
-                            }
-                            Err(e) => {
-                                app.ch_status = Some(format!("Failed to activate: {e}"));
-                            }
-                        }
-                    } else {
-                        app.ch_status =
-                            Some("Activate an enabled channel with a Base URL and model".into());
-                    }
-                }
-            }
-            KeyCode::Char('t') => {
-                if let Some(doc) = app.lua_config.as_ref() {
-                    if let Some(ch) = doc.channels.get(app.ch_selected).cloned() {
-                        let idx = app.ch_selected;
-                        if app.ch_test_results.len() <= idx {
-                            app.ch_test_results
-                                .resize(idx + 1, crate::app::ChannelTestStatus::Untested);
-                        }
-                        app.ch_test_results[idx] = crate::app::ChannelTestStatus::Testing;
-                        app.ch_status = Some(format!("Testing '{}'...", ch.name));
-                        let url = format!("{}/models", ch.base_url.trim_end_matches('/'));
-                        let api_key = ch.api_key.clone();
-                        let ch_name = ch.name.clone();
-                        let tx2 = ev_tx.clone();
-                        tokio::spawn(async move {
-                            let start = std::time::Instant::now();
-                            let http = reqwest::Client::builder()
-                                .timeout(std::time::Duration::from_secs(8))
-                                .build();
-                            let res = match http {
-                                Ok(c) => {
-                                    let mut req =
-                                        c.get(&url).header("User-Agent", "codex_cli_rs/0.1.0");
-                                    if !api_key.is_empty() {
-                                        req = req.bearer_auth(&api_key);
-                                    }
-                                    req.send().await
-                                }
-                                Err(e) => {
-                                    let _ = tx2.send(ClientEvent::PullNetResult(format!(
-                                        "Channel '{ch_name}' test error: {e}"
-                                    )));
-                                    return;
-                                }
-                            };
-                            let ms = start.elapsed().as_millis();
-                            let msg = match res {
-                                Ok(r) if r.status().is_success() => {
-                                    format!("Channel '{ch_name}' OK ({ms}ms)")
-                                }
-                                Ok(r) => {
-                                    format!("Channel '{ch_name}' HTTP {} ({ms}ms)", r.status())
-                                }
-                                Err(e) => {
-                                    format!("Channel '{ch_name}' failed: {e}")
-                                }
-                            };
-                            let _ = tx2.send(ClientEvent::PullNetResult(msg));
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
         return;
     }
 
@@ -800,6 +597,186 @@ async fn handle_key(
                     }
                 }
                 app.cfg_status = Some("Reloading kernel...".into());
+                let c = client.clone();
+                let tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    let msg = match c.reload_kernel().await {
+                        Ok(s) => format!("Kernel reloaded: {s}"),
+                        Err(e) => format!("Reload failed: {e}"),
+                    };
+                    let _ = tx.send(ClientEvent::PullNetResult(msg));
+                });
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if matches!(app.view_mode, ViewMode::Inbound | ViewMode::Outbound) {
+        let kind = if app.view_mode == ViewMode::Inbound {
+            crate::lua_config::EndpointKind::Inbound
+        } else {
+            crate::lua_config::EndpointKind::Outbound
+        };
+        if let Some(mut buf) = app.endpoint_editing.take() {
+            match key.code {
+                KeyCode::Esc => app.endpoint_status = Some("Edit cancelled".into()),
+                KeyCode::Enter => {
+                    let field = crate::lua_config::LuaConfigDoc::endpoint_fields(kind)
+                        .get(app.endpoint_field)
+                        .copied();
+                    if let (Some(doc), Some(field)) = (app.lua_config.as_mut(), field) {
+                        match doc.update_endpoint(kind, app.endpoint_index, field, &buf) {
+                            Ok(()) => {
+                                app.endpoint_status =
+                                    Some("Updated. Press s to save or r to save & reload.".into())
+                            }
+                            Err(err) => app.endpoint_status = Some(err),
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    app.endpoint_editing = Some(buf);
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    buf.push(c);
+                    app.endpoint_editing = Some(buf);
+                }
+                _ => app.endpoint_editing = Some(buf),
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.view_mode = ViewMode::Chat,
+            KeyCode::Up | KeyCode::Char('k') => {
+                let count = app
+                    .lua_config
+                    .as_ref()
+                    .map(|d| d.endpoint_count(kind))
+                    .unwrap_or(0);
+                if count > 0 {
+                    app.endpoint_index = if app.endpoint_index == 0 {
+                        count - 1
+                    } else {
+                        app.endpoint_index - 1
+                    };
+                    app.endpoint_field = 0;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let count = app
+                    .lua_config
+                    .as_ref()
+                    .map(|d| d.endpoint_count(kind))
+                    .unwrap_or(0);
+                if count > 0 {
+                    app.endpoint_index = (app.endpoint_index + 1) % count;
+                    app.endpoint_field = 0;
+                }
+            }
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                let count = crate::lua_config::LuaConfigDoc::endpoint_fields(kind).len();
+                app.endpoint_field = (app.endpoint_field + 1) % count;
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                let count = crate::lua_config::LuaConfigDoc::endpoint_fields(kind).len();
+                app.endpoint_field = if app.endpoint_field == 0 {
+                    count - 1
+                } else {
+                    app.endpoint_field - 1
+                };
+            }
+            KeyCode::Enter => {
+                if let Some(doc) = &app.lua_config {
+                    let fields = crate::lua_config::LuaConfigDoc::endpoint_fields(kind);
+                    if app.endpoint_index < doc.endpoint_count(kind) {
+                        app.endpoint_editing = Some(doc.endpoint_value(
+                            kind,
+                            app.endpoint_index,
+                            fields[app.endpoint_field],
+                        ));
+                    }
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('p')
+                if kind == crate::lua_config::EndpointKind::Inbound
+                    && crate::lua_config::LuaConfigDoc::endpoint_fields(kind)
+                        .get(app.endpoint_field)
+                        == Some(&"outbound") =>
+            {
+                if let Some(doc) = app.lua_config.as_mut() {
+                    let tags = doc
+                        .outbounds
+                        .iter()
+                        .map(|outbound| outbound.tag.clone())
+                        .collect::<Vec<_>>();
+                    if !tags.is_empty() {
+                        let current = doc.inbound_outbound(app.endpoint_index);
+                        let current_idx = tags.iter().position(|tag| tag == &current);
+                        let next = match (key.code, current_idx) {
+                            (KeyCode::Char('n'), Some(index)) => (index + 1) % tags.len(),
+                            (KeyCode::Char('p'), Some(index)) if index > 0 => index - 1,
+                            (KeyCode::Char('p'), Some(_)) => tags.len() - 1,
+                            _ => 0,
+                        };
+                        match doc.set_inbound_outbound(app.endpoint_index, &tags[next]) {
+                            Ok(()) => {
+                                app.endpoint_status = Some(format!(
+                                    "{} -> {}. Press s to save or r to save & reload.",
+                                    doc.inbounds
+                                        .get(app.endpoint_index)
+                                        .map(|inbound| inbound.tag.as_str())
+                                        .unwrap_or("inbound"),
+                                    tags[next]
+                                ));
+                            }
+                            Err(err) => app.endpoint_status = Some(err),
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(doc) = app.lua_config.as_mut() {
+                    match doc.add_endpoint(kind) {
+                        Ok(()) => {
+                            app.endpoint_index = doc.endpoint_count(kind).saturating_sub(1);
+                            app.endpoint_status = Some("Added endpoint. Press s to save.".into());
+                        }
+                        Err(err) => app.endpoint_status = Some(err),
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(doc) = app.lua_config.as_mut() {
+                    match doc.remove_endpoint(kind, app.endpoint_index) {
+                        Ok(()) => {
+                            app.endpoint_index = app
+                                .endpoint_index
+                                .min(doc.endpoint_count(kind).saturating_sub(1));
+                            app.endpoint_status = Some("Removed endpoint. Press s to save.".into());
+                        }
+                        Err(err) => app.endpoint_status = Some(err),
+                    }
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(doc) = &app.lua_config {
+                    app.endpoint_status = Some(match doc.save() {
+                        Ok(()) => format!("Saved {}", doc.path.display()),
+                        Err(err) => err,
+                    });
+                }
+            }
+            KeyCode::Char('r') => {
+                let Some(doc) = app.lua_config.as_ref() else {
+                    return;
+                };
+                if let Err(err) = doc.save() {
+                    app.endpoint_status = Some(err);
+                    return;
+                }
+                app.endpoint_status = Some("Reloading kernel...".into());
                 let c = client.clone();
                 let tx = ev_tx.clone();
                 tokio::spawn(async move {
@@ -1291,6 +1268,7 @@ async fn handle_slash(
                 app.transcript.push(TranscriptItem::System(
                     "Cannot start a new session while streaming.".into(),
                 ));
+                app.invalidate_transcript_layout();
                 return;
             }
             let had_content = app.session_has_content;
@@ -1311,6 +1289,7 @@ async fn handle_slash(
                 app.transcript.push(TranscriptItem::System(
                     "Cannot browse sessions while streaming.".into(),
                 ));
+                app.invalidate_transcript_layout();
                 return;
             }
             flush_current_session(app, actor).await;
@@ -1321,6 +1300,7 @@ async fn handle_slash(
                 app.transcript.push(TranscriptItem::System(
                     "No agents fetched yet (check Clash controller URL).".into(),
                 ));
+                app.invalidate_transcript_layout();
             } else {
                 let list = app
                     .agents
@@ -1335,6 +1315,7 @@ async fn handle_slash(
                     .join("; ");
                 app.transcript
                     .push(TranscriptItem::System(format!("Agents: {list}")));
+                app.invalidate_transcript_layout();
             }
         }
         "/net" => {
@@ -1349,16 +1330,25 @@ async fn handle_slash(
                 _ => ViewMode::Config,
             };
         }
-        "/channels" => {
-            app.view_mode = match app.view_mode {
-                ViewMode::Channels => ViewMode::Chat,
-                _ => ViewMode::Channels,
-            };
+        "/inbound" => {
+            app.endpoint_index = 0;
+            app.endpoint_field = 0;
+            app.endpoint_editing = None;
+            app.endpoint_status = None;
+            app.view_mode = ViewMode::Inbound;
+        }
+        "/outbound" => {
+            app.endpoint_index = 0;
+            app.endpoint_field = 0;
+            app.endpoint_editing = None;
+            app.endpoint_status = None;
+            app.view_mode = ViewMode::Outbound;
         }
         "/reload" => {
             app.transcript.push(TranscriptItem::System(
                 "Sending reload request to mynet kernel...".into(),
             ));
+            app.invalidate_transcript_layout();
             let c = client.clone();
             let tx = ev_tx.clone();
             tokio::spawn(async move {
@@ -1371,12 +1361,14 @@ async fn handle_slash(
         }
         "/help" => {
             app.transcript.push(TranscriptItem::System(
-                "Commands: /help, /sessions, /new, /agents, /net, /config, /channels, /reload, /quit".into()
+                "Commands: /help, /sessions, /new, /agents, /net, /config, /inbound, /outbound, /reload, /quit".into(),
             ));
+            app.invalidate_transcript_layout();
         }
         _ => {
             app.transcript
                 .push(TranscriptItem::System(format!("Unknown command: {head}")));
+            app.invalidate_transcript_layout();
         }
     }
     app.auto_scroll = true;
